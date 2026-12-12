@@ -30,6 +30,7 @@ from pydantic import Field
 from pydantic.json_schema import SkipJsonSchema
 
 from auth.oauth_config import is_stateless_mode
+from auth.permissions import is_action_denied
 from auth.service_decorator import require_google_service
 from core.attachment_storage import (
     get_attachment_storage,
@@ -58,6 +59,8 @@ from core.telemetry import record_degraded_failure
 from auth.scopes import (
     GMAIL_SEND_SCOPE,
     GMAIL_COMPOSE_SCOPE,
+    GMAIL_DRAFTS_CREATE_SCOPE,
+    GMAIL_DRAFTS_SCOPE,
     GMAIL_MODIFY_SCOPE,
     GMAIL_LABELS_SCOPE,
     has_required_scopes,
@@ -631,6 +634,24 @@ def _lacks_granted_scope(service, scope: str) -> bool:
     return isinstance(
         granted, (list, tuple, set, frozenset)
     ) and not has_required_scopes(granted, [scope])
+
+
+def _ensure_drafts_can_be_changed(service) -> None:
+    """Refuse a login that may only create drafts, before calling Gmail.
+
+    Checked here, not in the decorator, so creating a draft needs no more than
+    gmail.drafts.create.
+    """
+    if is_action_denied("gmail", "update_draft"):
+        raise UserInputError(
+            "Changing an existing draft is not allowed under the current permission "
+            "level; only creating drafts is."
+        )
+    if _lacks_granted_scope(service, GMAIL_DRAFTS_SCOPE):
+        raise UserInputError(
+            "Changing an existing draft needs the gmail.drafts scope, and this "
+            "credential was not granted it."
+        )
 
 
 def _validate_message_format_options(
@@ -3423,7 +3444,7 @@ async def _list_drafts_summary(
     ),
 )
 @handle_http_errors("draft_gmail_message", service_type="gmail")
-@require_google_service("gmail", GMAIL_COMPOSE_SCOPE)
+@require_google_service("gmail", GMAIL_DRAFTS_CREATE_SCOPE)
 async def draft_gmail_message(
     service,
     user_google_email: str,
@@ -3823,6 +3844,8 @@ async def draft_gmail_message(
         return await _list_drafts_summary(service, page_size, page_token, query)
     elif not draft_id:
         raise UserInputError(f"action='{action}' requires 'draft_id'.")
+    else:
+        _ensure_drafts_can_be_changed(service)
 
     if action == "delete":
         if supplied_content:

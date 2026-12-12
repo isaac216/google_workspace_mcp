@@ -33,7 +33,7 @@ These mirror the MCP server's own flags. **Default setup**: use stdio transport 
 | `--permissions gmail:organize drive:readonly` | Per-service permission levels. Mutually exclusive with `--read-only` and `--tools` |
 | `--disabled-tools send_gmail_message` | Block individual tools by name. Composes with every option above |
 
-Gmail permission levels: `readonly`, `organize`, `drafts`, `send`, `full` (cumulative).
+Gmail permission levels: `readonly`, `create_drafts`, `manage_drafts`, `organize`, `drafts`, `send`, `full` (cumulative). `create_drafts` uses the `gmail.drafts.create` scope, which can only create drafts; `manage_drafts` uses `gmail.drafts`, which can also change and delete them. Neither can send, while the `gmail.modify` and `gmail.compose` scopes requested from `organize` upward can.
 Tasks permission levels: `readonly`, `manage`, `full` (cumulative; `manage` allows create/update/move but excludes delete).
 Other services: `readonly`, `full`.
 

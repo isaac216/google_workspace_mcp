@@ -8,7 +8,7 @@ permissive — requesting level N implicitly includes all scopes from levels < N
 Usage:
     --permissions gmail:organize drive:readonly
 
-Gmail levels: readonly, organize, drafts, send, full
+Gmail levels: readonly, create_drafts, manage_drafts, organize, drafts, send, full
 Tasks levels: readonly, manage, full
 Other services: readonly, full (extensible by adding entries to SERVICE_PERMISSION_LEVELS)
 
@@ -24,6 +24,8 @@ from auth.scopes import (
     GMAIL_LABELS_SCOPE,
     GMAIL_MODIFY_SCOPE,
     GMAIL_COMPOSE_SCOPE,
+    GMAIL_DRAFTS_CREATE_SCOPE,
+    GMAIL_DRAFTS_SCOPE,
     GMAIL_SEND_SCOPE,
     GMAIL_SETTINGS_BASIC_SCOPE,
     DRIVE_READONLY_SCOPE,
@@ -70,6 +72,8 @@ logger = logging.getLogger(__name__)
 SERVICE_PERMISSION_LEVELS: Dict[str, List[Tuple[str, List[str]]]] = {
     "gmail": [
         ("readonly", [GMAIL_READONLY_SCOPE]),
+        ("create_drafts", [GMAIL_DRAFTS_CREATE_SCOPE]),
+        ("manage_drafts", [GMAIL_DRAFTS_SCOPE]),
         ("organize", [GMAIL_LABELS_SCOPE, GMAIL_MODIFY_SCOPE]),
         ("drafts", [GMAIL_COMPOSE_SCOPE]),
         ("send", [GMAIL_SEND_SCOPE]),
@@ -150,10 +154,42 @@ SERVICE_PERMISSION_LEVELS: Dict[str, List[Tuple[str, List[str]]]] = {
     ],
 }
 
+# Narrow scopes left out of a request that already holds a broader scope covering
+# them, so the draft-only levels do not change what the levels above them request
+# from Google.
+_SUPERSEDED_BY: Dict[str, FrozenSet[str]] = {
+    GMAIL_DRAFTS_CREATE_SCOPE: frozenset(
+        {GMAIL_DRAFTS_SCOPE, GMAIL_COMPOSE_SCOPE, GMAIL_MODIFY_SCOPE}
+    ),
+    GMAIL_DRAFTS_SCOPE: frozenset({GMAIL_COMPOSE_SCOPE, GMAIL_MODIFY_SCOPE}),
+}
+
+# Tool filtering only: a granted broad scope also satisfies a tool that declares
+# the narrow one. gmail.modify is left out on purpose, so the "organize" level
+# excludes the draft tools.
+_IMPLIED_FOR_TOOL_FILTERING: Dict[str, FrozenSet[str]] = {
+    GMAIL_COMPOSE_SCOPE: frozenset({GMAIL_DRAFTS_SCOPE, GMAIL_DRAFTS_CREATE_SCOPE}),
+    GMAIL_DRAFTS_SCOPE: frozenset({GMAIL_DRAFTS_CREATE_SCOPE}),
+}
+
+
+def _drop_superseded(scopes: Iterable[str]) -> List[str]:
+    """Return the scopes sorted, without those a broader one among them covers."""
+    present = set(scopes)
+    return sorted(
+        scope
+        for scope in present
+        if not _SUPERSEDED_BY.get(scope, frozenset()) & present
+    )
+
+
 # Actions denied at specific permission levels.
 # Maps service -> level -> frozenset of denied action names.
 # Levels not listed here (or services without entries) deny nothing.
 SERVICE_DENIED_ACTIONS: Dict[str, Dict[str, FrozenSet[str]]] = {
+    "gmail": {
+        "create_drafts": frozenset({"update_draft"}),
+    },
     "tasks": {
         "manage": frozenset({"delete", "clear_completed"}),
     },
@@ -232,10 +268,10 @@ def get_scopes_for_permission(service: str, level: str) -> List[str]:
             f"Valid levels: {valid}"
         )
 
-    return sorted(set(cumulative))
+    return _drop_superseded(cumulative)
 
 
-def get_scopes_for_union(service: str, levels: Iterable[str]) -> List[str]:
+def _scopes_added_by(service: str, levels: Iterable[str]) -> set[str]:
     """Get only the scopes each named level adds. Raises ValueError if any is unknown."""
     service_levels = SERVICE_PERMISSION_LEVELS.get(service)
     if service_levels is None:
@@ -252,7 +288,12 @@ def get_scopes_for_union(service: str, levels: Iterable[str]) -> List[str]:
             f"Valid levels: {list(additive_scopes)}"
         )
 
-    return sorted({scope for level in requested for scope in additive_scopes[level]})
+    return {scope for level in requested for scope in additive_scopes[level]}
+
+
+def get_scopes_for_union(service: str, levels: Iterable[str]) -> List[str]:
+    """Get the scopes to request for a union. Raises ValueError if a level is unknown."""
+    return _drop_superseded(_scopes_added_by(service, levels))
 
 
 def get_all_permission_scopes() -> List[str]:
@@ -278,7 +319,16 @@ def get_allowed_scopes_set() -> Optional[set[str]]:
     """
     if _PERMISSIONS is None:
         return None
-    return set(get_all_permission_scopes())
+    allowed = set(get_all_permission_scopes())
+    for service, level in _PERMISSIONS.items():
+        # A level named in a union keeps its tools even when a broader scope in
+        # the same union replaced its scope in the request.
+        if "+" in level:
+            allowed |= _scopes_added_by(service, level.split("+"))
+    for broad, narrow in _IMPLIED_FOR_TOOL_FILTERING.items():
+        if broad in allowed:
+            allowed |= narrow
+    return allowed
 
 
 def get_valid_levels(service: str) -> List[str]:
