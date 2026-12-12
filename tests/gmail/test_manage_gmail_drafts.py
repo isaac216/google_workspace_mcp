@@ -1,6 +1,7 @@
 """Tests for list_gmail_drafts, update_gmail_draft and delete_gmail_draft."""
 
 import base64
+import inspect
 import os
 import sys
 from email.message import EmailMessage
@@ -95,7 +96,9 @@ def _text(message, subtype):
 @pytest.mark.asyncio
 async def test_subject_only_edit_keeps_everything_else():
     service, drafts = _service(_reply_draft())
-    result = await update_gmail_draft(service, USER, "r1", subject="Re: 報價單（修正）")
+    result = await update_gmail_draft(
+        service, USER, "r1", "m1", subject="Re: 報價單（修正）"
+    )
 
     body, message = _sent(drafts)
     assert body["threadId"] == "t1"
@@ -113,7 +116,7 @@ async def test_subject_only_edit_keeps_everything_else():
 async def test_new_body_replaces_text_and_keeps_thread_headers_and_attachments():
     service, drafts = _service(_reply_draft())
     await update_gmail_draft(
-        service, USER, "r1", body="第一行\n第二行", include_signature=False
+        service, USER, "r1", "m1", body="第一行\n第二行", include_signature=False
     )
 
     _, message = _sent(drafts)
@@ -142,7 +145,7 @@ async def test_new_body_replaces_text_and_keeps_thread_headers_and_attachments()
 async def test_new_body_gets_the_signature_by_default():
     service, drafts = _service(_reply_draft())
     await update_gmail_draft(
-        service, USER, "r1", body="<p>新的</p>", body_format="html"
+        service, USER, "r1", "m1", body="<p>新的</p>", body_format="html"
     )
     _, message = _sent(drafts)
     assert "My Signature" in _text(message, "plain")
@@ -152,7 +155,7 @@ async def test_new_body_gets_the_signature_by_default():
 @pytest.mark.asyncio
 async def test_empty_string_clears_recipients_and_none_keeps_them():
     service, drafts = _service(_reply_draft())
-    await update_gmail_draft(service, USER, "r1", cc="", bcc="dave@example.com")
+    await update_gmail_draft(service, USER, "r1", "m1", cc="", bcc="dave@example.com")
     _, message = _sent(drafts)
     assert message["Cc"] is None
     assert message["Bcc"] == "dave@example.com"
@@ -173,7 +176,7 @@ async def test_update_refuses_when_the_draft_was_saved_again():
 async def test_update_without_any_field_is_rejected():
     service, drafts = _service(_reply_draft())
     with pytest.raises(UserInputError, match="Nothing to update"):
-        await update_gmail_draft(service, USER, "r1")
+        await update_gmail_draft(service, USER, "r1", "m1")
     drafts.update.assert_not_called()
 
 
@@ -197,7 +200,7 @@ async def test_delete_refuses_when_the_draft_was_saved_again():
 @pytest.mark.asyncio
 async def test_no_draft_tool_ever_calls_send():
     service, drafts = _service(_reply_draft())
-    await update_gmail_draft(service, USER, "r1", subject="x")
+    await update_gmail_draft(service, USER, "r1", "m1", subject="x")
     await delete_gmail_draft(service, USER, "r1", expected_message_id="m1")
     drafts.send.assert_not_called()
     service.users().messages().send.assert_not_called()
@@ -233,3 +236,20 @@ async def test_list_shows_the_ids_the_other_tools_need():
     }
     for expected in ("Draft ID: r1", "Message ID: m1", "alice@example.com", "NEXT"):
         assert expected in result
+
+
+@pytest.mark.parametrize("tool", [update_gmail_draft, delete_gmail_draft])
+def test_message_id_is_required(tool):
+    parameter = inspect.signature(tool).parameters["expected_message_id"]
+    assert parameter.default is inspect.Parameter.empty
+
+
+@pytest.mark.asyncio
+async def test_blank_message_id_does_not_bypass_the_check():
+    service, drafts = _service(_reply_draft())
+    with pytest.raises(UserInputError, match="changed since it was read"):
+        await update_gmail_draft(service, USER, "r1", "", body="x")
+    with pytest.raises(UserInputError, match="changed since it was read"):
+        await delete_gmail_draft(service, USER, "r1", "")
+    drafts.update.assert_not_called()
+    drafts.delete.assert_not_called()

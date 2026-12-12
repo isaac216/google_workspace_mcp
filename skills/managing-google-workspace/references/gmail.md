@@ -169,7 +169,7 @@ Edit a draft in place. Only the given fields change; thread, sender, attachments
 |-----------|------|----------|---------|-------|
 | user_google_email | string | yes | | |
 | draft_id | string | yes | | From `list_gmail_drafts` or `draft_gmail_message` |
-| expected_message_id | string | no | | Message ID of the version you read; the call fails if the draft was saved again since. Always pass it when replacing the body |
+| expected_message_id | string | yes | | Message ID of the version you read, from `list_gmail_drafts`; the call fails if the draft was saved again since |
 | subject | string | no | | Omit to keep |
 | body | string | no | | Replaces the entire body text, including signature and quoted message; omit to keep |
 | body_format | string | no | plain | `plain` or `html` |

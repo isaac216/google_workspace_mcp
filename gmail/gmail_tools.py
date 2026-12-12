@@ -3804,11 +3804,11 @@ async def update_gmail_draft(
         Field(description="Draft ID, from list_gmail_drafts or draft_gmail_message."),
     ],
     expected_message_id: Annotated[
-        Optional[str],
+        str,
         Field(
-            description="Message ID of the draft version you read. If the draft was saved again since (for example edited in Gmail), nothing is changed and the call fails. Always pass it when replacing the body.",
+            description="Message ID of the draft version you read, from list_gmail_drafts. If the draft was saved again since (for example edited in Gmail), nothing is changed and the call fails: read it again, then retry.",
         ),
-    ] = None,
+    ],
     subject: Annotated[
         Optional[str], Field(description="New subject. Omit to keep the current one.")
     ] = None,

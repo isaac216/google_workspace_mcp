@@ -2102,13 +2102,13 @@ async def fetch_draft_mime(service, draft_id: str) -> tuple[Dict[str, Any], byte
 
 
 def ensure_draft_unchanged(
-    draft_id: str, current_message_id: Optional[str], expected: Optional[str]
+    draft_id: str, current_message_id: Optional[str], expected: str
 ) -> None:
     """Refuse to touch a draft someone edited since the caller last read it.
 
     Gmail gives a draft a new message ID every time it is saved.
     """
-    if expected and expected != current_message_id:
+    if expected != current_message_id:
         raise UserInputError(
             f"Draft '{draft_id}' changed since it was read (message ID is now "
             f"'{current_message_id}', expected '{expected}'), so nothing was done. "
