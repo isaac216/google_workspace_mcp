@@ -87,15 +87,6 @@ async def test_recipient_and_subject_must_be_given(send, mode, blank, missing):
         await send(**mode, **given, original_attachments=["合約.pdf"])
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "extra", [{}, {"to": "a@example.com", "subject": "Hi", "body": "harmless"}]
-)
-async def test_a_draft_cannot_be_sent_by_its_id(send, extra):
-    with pytest.raises(ToolError, match="Nothing was sent. draft_id"):
-        await send(draft_id="r1", **extra)
-
-
 # --- forwards ---
 
 

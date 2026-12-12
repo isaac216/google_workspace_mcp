@@ -57,6 +57,7 @@ def test_every_tool_holding_the_send_scope_asks():
 REVIEWED_CALLS = {
     ("send_gmail_message", "messages.send"),
     ("_forward_gmail_message_impl", "messages.send"),  # sends for the tool above only
+    ("send_stored_draft", "drafts.send"),  # sends for send_gmail_message only
     ("delete_gmail_draft", "drafts.delete"),
     ("_move_message", "messages.trash"),  # trash_gmail_messages
     ("_move_message", "messages.modify"),  # trash_gmail_messages
@@ -101,6 +102,18 @@ def test_no_other_code_path_sends_or_deletes():
     assert set(_calls_that_send_or_delete()) == REVIEWED_CALLS
 
 
+def test_only_the_send_tool_sends_stored_drafts():
+    tree = ast.parse(Path(gmail_tools.__file__).read_text())
+    callers = {
+        function.name
+        for function in tree.body
+        if isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef))
+        for node in ast.walk(function)
+        if isinstance(node, ast.Name) and node.id == "send_stored_draft"
+    }
+    assert callers == {"send_gmail_message"}
+
+
 # --- the draft tool, which does not ask ---
 
 
@@ -108,7 +121,7 @@ def test_no_other_code_path_sends_or_deletes():
 async def test_the_draft_tool_can_neither_delete_nor_send(call_tool):
     service = fake_gmail(draft=_mail("合約"))
     for action in ("delete", "send"):
-        with pytest.raises(ToolError, match="'create', 'update' or 'list'"):
+        with pytest.raises(ToolError, match="'create', 'update', 'list' or 'preview'"):
             await call_tool(
                 service, "draft_gmail_message", action=action, draft_id="r1"
             )

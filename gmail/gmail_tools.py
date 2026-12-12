@@ -67,11 +67,10 @@ from auth.scopes import (
 from gmail.gmail_helpers import (
     FILTER_APPLY_DEFAULT_MAX_MESSAGES,
     GMAIL_METADATA_HEADERS,
+    MessagePriority,
     PRIORITY_DESCRIPTION,
     RAW_BODY_TRUNCATE_LIMIT,
     THREAD_REPLY_CONTEXT_FIELDS,
-    MessagePriority,
-    _STALE_GMAIL_TAB_WARNING,
     _analyze_thread_ownership_impl,
     _build_forward_content,
     _build_web_compose_raw,
@@ -101,6 +100,7 @@ from gmail.gmail_helpers import (
     _retryable_result_ids,
     _send_as_display_name,
     _signature_html_to_text,
+    _STALE_GMAIL_TAB_WARNING,
     _update_draft_addressing,
     _update_rebuild_reasons,
     _wrap_signature_html,
@@ -123,9 +123,11 @@ from gmail.gmail_helpers import (
     html_to_text_preserving_breaks,
     modify_gmail_thread_labels,
     move_messages,
+    preview_stored_draft,
     read_gmail_message_page,
     reject_removal_labels,
     send_message_once,
+    send_stored_draft,
     thread_message_status,
     update_gmail_filter,
 )
@@ -2799,7 +2801,13 @@ async def send_gmail_message(
     draft_id: Annotated[
         Optional[str],
         Field(
-            description="Not accepted: the user approving the send would see only an ID. Let the user send the draft in Gmail, or pass its content here.",
+            description="Send this stored draft as it stands, layout and attachments included. The user sees only the arguments, so to, cc, bcc, subject, body and original_attachments must repeat the draft exactly: get them, and expected_message_id, from draft_gmail_message(action='preview'). Nothing is sent if anything differs.",
+        ),
+    ] = None,
+    expected_message_id: Annotated[
+        Optional[str],
+        Field(
+            description="Required with draft_id: Message ID of the draft version you previewed. If the draft was saved again since, nothing is sent.",
         ),
     ] = None,
     original_subject: Annotated[
@@ -2811,7 +2819,7 @@ async def send_gmail_message(
     original_attachments: Annotated[
         Optional[StringList],
         Field(
-            description="Required when forwarding a message that has attachments, unless include_forwarded_attachments is false: the file names of all of them, so the user sees what goes out. Nothing is sent if they do not match.",
+            description="Required when sending a draft or forwarding a message that has attachments (a forward can leave them out with include_forwarded_attachments=false): the file names of all of them, so the user sees what goes out. Nothing is sent if they do not match.",
         ),
     ] = None,
 ) -> str:
@@ -2821,9 +2829,9 @@ async def send_gmail_message(
     from configured alias addresses.
 
     The user is asked to approve every call and sees only the arguments, so they must
-    show everything that goes out: to and subject are always required, reply_all and
-    draft_id are refused, and a forwarded or quoted message is named by its subject
-    and attachments. A refusal gives the real values to pass.
+    show everything that goes out: to and subject are always required, reply_all is
+    refused, a draft's whole content is repeated, and a forwarded or quoted message
+    is named by its subject and attachments. A refusal gives the real values to pass.
 
     To forward an existing message, pass forward_message_id. The original body (quoted
     with a "Forwarded message" header) and attachments are carried over. In forward
@@ -2877,7 +2885,10 @@ async def send_gmail_message(
             result says why it was left out.
         reply_all (bool): Not accepted when sending; pass every recipient in to and cc.
         priority (str): 'high' or 'low' adds priority headers. Defaults to 'normal'.
-        draft_id (Optional[str]): Not accepted; pass the draft's content instead.
+        draft_id (Optional[str]): Stored draft to send as it stands, with its content
+            repeated in the other arguments as draft_gmail_message(action="preview")
+            returns them.
+        expected_message_id (Optional[str]): Message ID of the previewed version.
         original_subject (Optional[str]): Exact subject of the message being forwarded
             or quoted. Required in both cases.
         original_attachments (Optional[List[str]]): File names of the forwarded
@@ -2978,9 +2989,47 @@ async def send_gmail_message(
             include_forwarded_attachments=False
         )
     """
-    ensure_send_names_everything(
-        to=to, subject=subject, reply_all=reply_all, draft_id=draft_id
-    )
+    ensure_send_names_everything(to=to, subject=subject, reply_all=reply_all)
+    if draft_id:
+        unusable = [
+            name
+            for name, given in (
+                ("forward_message_id", forward_message_id),
+                ("thread_id", thread_id),
+                ("in_reply_to", in_reply_to),
+                ("references", references),
+                ("attachments", attachments),
+                ("quote_original", quote_original),
+                ("from_name", from_name),
+                ("body_format", body_format != "plain"),
+                ("priority", priority != "normal"),
+            )
+            if given
+        ]
+        if unusable:
+            raise UserInputError(
+                "Nothing was sent. draft_id sends the draft as it stands and cannot be "
+                f"combined with {', '.join(unusable)}. Change the draft with "
+                "draft_gmail_message(action='update') first."
+            )
+        sent = await send_stored_draft(
+            service,
+            draft_id,
+            user_google_email,
+            expected_message_id or "",
+            to=to,
+            cc=cc,
+            bcc=bcc,
+            subject=subject,
+            body=body,
+            from_email=from_email,
+            original_attachments=original_attachments,
+        )
+        return f"Draft {draft_id} sent! Message ID: {sent.get('id')}"
+    if expected_message_id:
+        raise UserInputError(
+            "Nothing was sent. expected_message_id only applies together with draft_id."
+        )
     _ensure_linked_files_are_named(attachments)
     _reject_entity_escaped_html_body(body, body_format)
 
@@ -3550,14 +3599,14 @@ async def draft_gmail_message(
         ),
     ] = None,
     action: Annotated[
-        Literal["create", "update", "list"],
+        Literal["create", "update", "list", "preview"],
         Field(
-            description="'create' (default) makes a new draft. 'update' revises draft_id in place, keeping its to/cc/bcc/subject/sender/attachments/priority unless passed: without a body only to/cc/bcc/subject change, with a body the message is rebuilt around it. 'list' returns drafts with their Draft IDs.",
+            description="'create' (default) makes a new draft. 'update' revises draft_id in place, keeping its to/cc/bcc/subject/sender/attachments/priority unless passed: without a body only to/cc/bcc/subject change, with a body the message is rebuilt around it. 'list' returns drafts with their Draft IDs. 'preview' returns the exact arguments with which send_gmail_message sends draft_id as it stands.",
         ),
     ] = "create",
     draft_id: Annotated[
         Optional[str],
-        Field(description="Draft to update."),
+        Field(description="Draft to update or preview."),
     ] = None,
     expected_message_id: Annotated[
         Optional[str],
@@ -3858,6 +3907,12 @@ async def draft_gmail_message(
         return await _list_drafts_summary(service, page_size, page_token, query)
     elif not draft_id:
         raise UserInputError(f"action='{action}' requires 'draft_id'.")
+    elif action == "preview":
+        if supplied_content:
+            raise UserInputError(
+                f"action='preview' takes only draft_id; got {', '.join(supplied_content)}."
+            )
+        return await preview_stored_draft(service, draft_id, user_google_email)
     else:
         _ensure_drafts_can_be_changed(service)
 

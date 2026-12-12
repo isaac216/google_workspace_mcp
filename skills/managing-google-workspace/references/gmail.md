@@ -125,7 +125,8 @@ Claude Code asks the user to approve every call, and the prompt shows only the a
 | include_signature | boolean | no | true | Append Gmail signature if available |
 | attachments | array | no | | See attachment format below |
 | priority | string | no | normal | `high` or `low` adds Importance / X-Priority / Priority headers that Outlook, Apple Mail and Thunderbird display; Gmail does not show them |
-| draft_id | string | no | | Not accepted: the prompt would show only an ID. Let the user send the draft in Gmail, or pass its content here |
+| draft_id | string | no | | Send this stored draft as it stands. Repeat its to, cc, bcc, subject, body and original_attachments exactly as `draft_gmail_message(action="preview")` returns them; nothing is sent if anything differs |
+| expected_message_id | string | with draft_id | | Message ID from the same preview; nothing is sent if the draft was saved again since |
 
 **Attachment format** (each item is an object):
 - **File path**: `{"path": "path/to/file.pdf"}` -- optionally add `"filename"` and `"mime_type"`. Use forward slashes on all platforms
@@ -137,8 +138,8 @@ Create, update, or list drafts. Creating has the same capabilities as send (incl
 
 | Parameter | Type | Required | Default | Notes |
 |-----------|------|----------|---------|-------|
-| action | string | no | "create" | "create", "update", or "list" |
-| draft_id | string | for update | | Stable across updates; find it with action="list" |
+| action | string | no | "create" | "create", "update", "list", or "preview" (the arguments that send a draft as it stands) |
+| draft_id | string | for update and preview | | Stable across updates; find it with action="list" |
 | expected_message_id | string | for update | | Message ID of the draft version you read or wrote, returned by list, create and update. Changes on every save, so an update based on an older version is refused |
 | clear_fields | array | no | | update only: any of "to", "cc", "bcc", "subject", "attachments" to empty |
 | page_size | integer | no | 25 | list only, max 100 |
@@ -308,6 +309,7 @@ Create, delete, update, or apply a filter. Update recreates the filter (Gmail ha
 - Use `draft_gmail_message` when you want the user to review before sending. It supports `include_signature` (auto-appends Gmail signature) and `quote_original` (includes quoted reply text).
 - Use `send_gmail_message` for immediate delivery. It does not send drafts by ID: a draft reviewed in Gmail is sent there by the user.
 - To revise a draft, use `draft_gmail_message(action="update", draft_id=..., expected_message_id=...)` instead of creating a second draft. If it is refused because the draft was saved again, read the new version with `get_gmail_message_content` first: the user may have edited it in Gmail.
+- To send a draft the user approved, preview it and pass exactly what that returns to `send_gmail_message`. The draft itself goes out, so none is left behind. If the preview refuses, the user has to send it in Gmail.
 - To forward, pass `forward_message_id` to either tool; the quoted body and (by default) attachments are carried over, and `body` becomes an optional note. A draft also takes over the subject; a send needs `subject`, `original_subject` and `original_attachments`.
 
 ### Attachments

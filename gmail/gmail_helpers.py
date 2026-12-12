@@ -10,6 +10,7 @@ import contextlib
 import hashlib
 import html
 import itertools
+import json
 import logging
 import re
 import secrets
@@ -2654,17 +2655,8 @@ def ensure_send_names_everything(
     to: Optional[str],
     subject: Optional[str],
     reply_all: bool,
-    draft_id: Optional[str],
 ) -> None:
     """Refuse a send whose recipients, subject or content come from elsewhere."""
-    if draft_id:
-        raise UserInputError(
-            "Nothing was sent. draft_id is not accepted: the user approving the send "
-            "would see only an ID, not the recipients, text and attachments. Let the "
-            "user send the draft in Gmail, or read it and pass its to, cc, bcc, "
-            "subject, body, attachments and thread_id here, then remove it with "
-            "delete_gmail_draft."
-        )
     if reply_all:
         raise UserInputError(
             "Nothing was sent. reply_all is not accepted: the user approving the send "
@@ -2703,3 +2695,171 @@ def ensure_attachments_are_shown(names: List[str], shown: Optional[List[str]]) -
             "exactly these as 'original_attachments', or set "
             "include_forwarded_attachments to false."
         )
+
+
+# Sending a stored draft. The prompt would show only its ID, so the arguments have
+# to repeat everything in it, and what is sent is the very copy they were compared
+# with: an edit saved in Gmail in the meantime cannot slip in.
+
+_REMOTE_IMAGE_RE = re.compile(
+    r"""<img\b[^>]*?\bsrc\s*=\s*["']?(https?://[^"'\s>]+)""", re.IGNORECASE
+)
+_PLAIN_MARKUP_RE = re.compile(
+    r"""https?://\S+|\[(?:image|cid):[^\]]*\]|^[\s>]*\d+\.\s""",
+    re.IGNORECASE | re.MULTILINE,
+)
+_LET_THE_USER_SEND = "Let the user send this draft in Gmail."
+
+
+def _addresses(value: Optional[str]) -> List[str]:
+    """Return the bare addresses of a header, or [''] when it cannot be read."""
+    if not (value or "").strip():
+        return []
+    return sorted(address.lower() for _name, address in getaddresses([value]))
+
+
+def _squash(text: Optional[str]) -> str:
+    return " ".join(re.sub("[\u200b-\u200d\ufeff]", "", text or "").split())
+
+
+def _text_missing_from(shown: str, plain: str) -> List[str]:
+    """Words of the plain-text version that the shown (HTML) text does not have."""
+    known = "".join(re.findall(r"\w+", shown)).casefold()
+    words = re.findall(r"\w{2,}", _PLAIN_MARKUP_RE.sub(" ", plain))
+    return [word for word in words if word.casefold() not in known]
+
+
+def draft_send_arguments(raw_bytes: bytes, user_email: str) -> Dict[str, Any]:
+    """Everything a stored draft would send, as send_gmail_message arguments.
+
+    Raises when part of it cannot be put in front of the user.
+    """
+    _parse_stored_draft(raw_bytes)
+    message = BytesParser(policy=default_email_policy).parsebytes(raw_bytes)
+
+    if message["Reply-To"]:
+        raise UserInputError(
+            f"Nothing was sent. Replies to this draft would go to "
+            f"{message['Reply-To']}. {_LET_THE_USER_SEND}"
+        )
+
+    html, plain, files = [], [], []
+    for part in _leaf_parts(message):
+        if not _is_body_text(part):
+            files.append(part.get_filename() or f"({part.get_content_type()})")
+        elif part.get_content_type() == "text/html":
+            html.append(part.get_content())
+        else:
+            plain.append(part.get_content())
+
+    markup, text = "\n".join(html), "\n".join(plain)
+    body = text
+    if html:
+        body = html_to_text_preserving_breaks(markup)
+        unseen = _text_missing_from(body, text)
+        if unseen:
+            raise UserInputError(
+                "Nothing was sent. The plain-text version of this draft says things "
+                f"its formatted version does not: {' '.join(unseen[:20])}. "
+                f"{_LET_THE_USER_SEND}"
+            )
+        body = body.strip() + format_html_links(markup, body)
+        images = list(dict.fromkeys(_REMOTE_IMAGE_RE.findall(markup)))
+        if images:
+            body += "\n\n--- REMOTE IMAGES ---\n" + "\n".join(f"- {i}" for i in images)
+
+    arguments: Dict[str, Any] = {
+        "to": str(message["To"] or ""),
+        "cc": str(message["Cc"] or ""),
+        "bcc": str(message["Bcc"] or ""),
+        "subject": str(message["Subject"] or ""),
+        "original_attachments": files,
+        "body": body.strip(),
+    }
+    sender = _addresses(str(message["From"] or ""))
+    if sender and sender != [user_email.lower()]:
+        arguments["from_email"] = str(message["From"])
+    for name in ("to", "cc", "bcc", "from_email"):
+        if "" in _addresses(arguments.get(name)):
+            raise UserInputError(
+                f"Nothing was sent. The draft's '{name}' could not be read: "
+                f"{arguments[name]!r}. {_LET_THE_USER_SEND}"
+            )
+    return arguments
+
+
+async def preview_stored_draft(service, draft_id: str, user_email: str) -> str:
+    """Return the arguments that send a draft as it stands."""
+    raw_bytes, stored = await _fetch_draft_raw(service, draft_id)
+    arguments = draft_send_arguments(raw_bytes, user_email)
+    shown = {key: value for key, value in arguments.items() if value}
+    return (
+        "To send this draft as it stands, call send_gmail_message with exactly these "
+        "arguments. The user is then asked to approve them.\n"
+        + json.dumps(
+            {"draft_id": draft_id, "expected_message_id": stored.get("id"), **shown},
+            ensure_ascii=False,
+            indent=2,
+        )
+    )
+
+
+async def send_stored_draft(
+    service, draft_id: str, user_email: str, expected_message_id: str, **shown: Any
+) -> Dict[str, Any]:
+    """Send a draft whose whole content was repeated in the arguments."""
+    gone = UserInputError(
+        f"Nothing was sent. Draft '{draft_id}' no longer exists: the user probably "
+        "already sent or deleted it in Gmail while the approval was open. Do not "
+        "send its content again; look in Sent or ask the user."
+    )
+    try:
+        raw_bytes, stored = await _fetch_draft_raw(service, draft_id)
+    except UserInputError as exc:
+        if _http_error_status(exc.__cause__) == 404:
+            raise gone from exc
+        raise
+    ensure_draft_unchanged(draft_id, stored.get("id"), expected_message_id)
+    actual = draft_send_arguments(raw_bytes, user_email)
+
+    wrong = [
+        name
+        for name in ("to", "cc", "bcc", "from_email")
+        if _addresses(shown.get(name)) != _addresses(actual.get(name))
+    ]
+    wrong += [
+        name
+        for name in ("subject", "body")
+        if _squash(shown.get(name)) != _squash(actual[name])
+    ]
+    if sorted(shown.get("original_attachments") or []) != sorted(
+        actual["original_attachments"]
+    ):
+        wrong.append("original_attachments")
+    if wrong:
+        raise UserInputError(
+            f"Nothing was sent. These do not match the draft: {', '.join(wrong)}. Read "
+            "it with draft_gmail_message(action='preview') and pass exactly what that "
+            "returns, so the user approves what goes out."
+        )
+    if not _addresses(actual["to"]):
+        raise UserInputError(
+            f"Nothing was sent. The draft has no 'to'. {_LET_THE_USER_SEND}"
+        )
+
+    checked_bytes, is_threaded = _patch_draft_addressing(
+        raw_bytes, to=None, cc=None, bcc=None, subject=None
+    )
+    message = {"raw": base64.urlsafe_b64encode(checked_bytes).decode("ascii")}
+    if stored.get("threadId") and is_threaded:
+        message["threadId"] = stored["threadId"]
+    try:
+        return await send_message_once(
+            service.users()
+            .drafts()
+            .send(userId="me", body={"id": draft_id, "message": message})
+        )
+    except HttpError as exc:
+        if _http_error_status(exc) == 404:
+            raise gone from exc
+        raise
