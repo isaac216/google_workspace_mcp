@@ -183,7 +183,9 @@ async def test_update_without_any_field_is_rejected():
 @pytest.mark.asyncio
 async def test_delete_returns_the_content_it_removed():
     service, drafts = _service(_reply_draft())
-    result = await delete_gmail_draft(service, USER, "r1", expected_message_id="m1")
+    result = await delete_gmail_draft(
+        service, USER, "r1", expected_message_id="m1", subject="Re: 報價單"
+    )
     drafts.delete.assert_called_once_with(userId="me", id="r1")
     for expected in ("alice@example.com", "Re: 報價單", "舊的內文", "報價.pdf"):
         assert expected in result
@@ -193,7 +195,9 @@ async def test_delete_returns_the_content_it_removed():
 async def test_delete_refuses_when_the_draft_was_saved_again():
     service, drafts = _service(_reply_draft(), message_id="m9")
     with pytest.raises(UserInputError, match="changed since it was read"):
-        await delete_gmail_draft(service, USER, "r1", expected_message_id="m1")
+        await delete_gmail_draft(
+            service, USER, "r1", expected_message_id="m1", subject="Re: 報價單"
+        )
     drafts.delete.assert_not_called()
 
 
@@ -201,7 +205,9 @@ async def test_delete_refuses_when_the_draft_was_saved_again():
 async def test_no_draft_tool_ever_calls_send():
     service, drafts = _service(_reply_draft())
     await update_gmail_draft(service, USER, "r1", "m1", subject="x")
-    await delete_gmail_draft(service, USER, "r1", expected_message_id="m1")
+    await delete_gmail_draft(
+        service, USER, "r1", expected_message_id="m1", subject="Re: 報價單"
+    )
     drafts.send.assert_not_called()
     service.users().messages().send.assert_not_called()
 
@@ -250,6 +256,6 @@ async def test_blank_message_id_does_not_bypass_the_check():
     with pytest.raises(UserInputError, match="changed since it was read"):
         await update_gmail_draft(service, USER, "r1", "", body="x")
     with pytest.raises(UserInputError, match="changed since it was read"):
-        await delete_gmail_draft(service, USER, "r1", "")
+        await delete_gmail_draft(service, USER, "r1", "", "Re: 報價單")
     drafts.update.assert_not_called()
     drafts.delete.assert_not_called()

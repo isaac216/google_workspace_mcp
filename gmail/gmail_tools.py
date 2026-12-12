@@ -96,10 +96,13 @@ from gmail.gmail_helpers import (
     build_label_color,
     decode_part_body,
     describe_draft,
+    draft_subject,
     ensure_draft_unchanged,
+    ensure_subject_matches,
     fetch_attachment_backed_bodies,
     fetch_draft_mime,
     fetch_draft_summaries,
+    fetch_message_subject,
     format_filter_apply_result,
     format_html_links,
     format_thread_label_outcomes,
@@ -108,6 +111,7 @@ from gmail.gmail_helpers import (
     modify_gmail_thread_labels,
     read_gmail_message_page,
     rebuild_draft_mime,
+    reject_removal_labels,
     send_message_once,
     update_gmail_filter,
 )
@@ -132,6 +136,12 @@ INCLUDE_LINKS_DESCRIPTION = (
     "When True, append a LINKS section listing the http(s) URLs from the HTML "
     "body that the text output omits. Only applies to body_format='text'."
 )
+
+# Claude Code then asks a person on every call, in every permission mode. An
+# email can carry instructions for the agent reading it; sending and deleting
+# must never follow from those without someone agreeing to it.
+ASK_USER_EVERY_TIME = {"anthropic/requiresUserInteraction": True}
+MAX_TRASH_MESSAGES = 50
 
 # Keep ``None`` valid at runtime without publishing it as an ``anyOf`` branch.
 # Cowork needs a top-level array schema, while Moonshot rejects the previous
@@ -2660,6 +2670,7 @@ async def get_gmail_attachment_content(
         idempotentHint=False,
         openWorldHint=True,
     ),
+    meta=ASK_USER_EVERY_TIME,
 )
 @handle_http_errors("send_gmail_message", service_type="gmail")
 @require_google_service("gmail", ["gmail_read", GMAIL_SEND_SCOPE])
@@ -3907,6 +3918,7 @@ async def update_gmail_draft(
         idempotentHint=False,
         openWorldHint=True,
     ),
+    meta=ASK_USER_EVERY_TIME,
 )
 @handle_http_errors("delete_gmail_draft", service_type="gmail")
 @require_google_service("gmail", GMAIL_DRAFTS_SCOPE)
@@ -3923,12 +3935,18 @@ async def delete_gmail_draft(
             description="Message ID of the draft version you read, from list_gmail_drafts. If the draft was saved again since, it is not deleted.",
         ),
     ],
+    subject: Annotated[
+        str,
+        Field(
+            description="The draft's subject, '' if it has none. The user sees it when asked to approve, so it must match the draft or nothing is deleted.",
+        ),
+    ],
 ) -> str:
     """
     Permanently deletes one draft. Gmail does not move it to Trash, so it cannot
     be restored there; the deleted draft's recipients, subject and text are
     returned so it can be recreated (attachments are only listed by name).
-    Confirm with the user before deleting a draft you did not create.
+    The user is asked to approve every call.
 
     Returns:
         str: Confirmation, followed by the content of the deleted draft.
@@ -3938,6 +3956,7 @@ async def delete_gmail_draft(
     )
     current, source = await fetch_draft_mime(service, draft_id)
     ensure_draft_unchanged(draft_id, current.get("id"), expected_message_id)
+    ensure_subject_matches(f"Draft '{draft_id}'", draft_subject(source), subject)
     content = describe_draft(source)
     await asyncio.to_thread(
         service.users().drafts().delete(userId="me", id=draft_id).execute
@@ -4823,7 +4842,8 @@ async def modify_gmail_message_labels(
     """
     Adds or removes labels from a Gmail message.
     To archive an email, remove the INBOX label.
-    To delete an email, add the TRASH label.
+    Moving to Trash or Spam is refused here: use trash_gmail_messages. To take an
+    email back out, remove the TRASH or SPAM label.
 
     Args:
         user_google_email (str): The user's Google email address. Required.
@@ -4837,6 +4857,7 @@ async def modify_gmail_message_labels(
     logger.info(
         f"[modify_gmail_message_labels] Invoked. Email: '{user_google_email}', Message ID: '{message_id}'"
     )
+    reject_removal_labels(add_label_ids)
 
     if not add_label_ids and not remove_label_ids:
         raise UserInputError(
@@ -5002,6 +5023,7 @@ async def batch_modify_gmail_message_labels(
     thread_ids are modified one at a time with users.threads.modify, e.g.
     archive a conversation with remove_label_ids=["INBOX"] or mark it read with
     remove_label_ids=["UNREAD"]. Each thread reports its own outcome.
+    Adding TRASH or SPAM is refused: use trash_gmail_messages.
     message_ids and thread_ids can be combined; at least one is required, as is
     at least one of add_label_ids or remove_label_ids.
 
@@ -5023,6 +5045,7 @@ async def batch_modify_gmail_message_labels(
     logger.info(
         f"[batch_modify_gmail_message_labels] Invoked. Email: '{user_google_email}', Message IDs: '{message_ids}', Thread IDs: '{thread_ids}'"
     )
+    reject_removal_labels(add_label_ids)
 
     if not add_label_ids and not remove_label_ids:
         raise UserInputError(
@@ -5113,3 +5136,71 @@ async def batch_modify_gmail_message_labels(
         lines.append("")
         lines.append(thread_report)
     return "\n".join(lines)
+
+
+@server.tool(
+    title="Trash Gmail Messages",
+    annotations=ToolAnnotations(
+        readOnlyHint=False,
+        destructiveHint=True,
+        idempotentHint=True,
+        openWorldHint=True,
+    ),
+    meta=ASK_USER_EVERY_TIME,
+)
+@handle_http_errors("trash_gmail_messages", service_type="gmail")
+@require_google_service("gmail", GMAIL_MODIFY_SCOPE)
+async def trash_gmail_messages(
+    service,
+    user_google_email: str,
+    messages: Annotated[
+        JsonDict,
+        Field(
+            description="Maps each message ID to that message's subject ('' if it has none), at most 50. The user sees the subjects when asked to approve, so every one must match its message or nothing is moved.",
+        ),
+    ],
+    destination: Annotated[
+        Literal["trash", "spam"],
+        Field(
+            description="'trash' (default) or 'spam'. Gmail empties both after 30 days."
+        ),
+    ] = "trash",
+) -> str:
+    """
+    Moves messages to Trash or Spam. The user is asked to approve every call. It
+    never deletes permanently: undo by removing the TRASH or SPAM label and adding
+    INBOX with modify_gmail_message_labels.
+
+    Returns:
+        str: The messages that were moved.
+    """
+    logger.info(
+        f"[trash_gmail_messages] Invoked. Email: '{user_google_email}', count={len(messages)}, destination={destination}"
+    )
+    if not messages or len(messages) > MAX_TRASH_MESSAGES:
+        raise UserInputError(
+            f"Pass between 1 and {MAX_TRASH_MESSAGES} messages, got {len(messages)}."
+        )
+
+    # Check all of them before moving any.
+    for message_id, subject in messages.items():
+        ensure_subject_matches(
+            f"Message '{message_id}'",
+            await fetch_message_subject(service, message_id),
+            str(subject or ""),
+        )
+
+    api = service.users().messages()
+    for message_id in messages:
+        if destination == "trash":
+            request = api.trash(userId="me", id=message_id)
+        else:
+            request = api.modify(
+                userId="me",
+                id=message_id,
+                body={"addLabelIds": ["SPAM"], "removeLabelIds": ["INBOX"]},
+            )
+        await asyncio.to_thread(request.execute, num_retries=GOOGLE_API_WRITE_RETRIES)
+
+    moved = "\n".join(f"- {subject} ({mid})" for mid, subject in messages.items())
+    return f"Moved {len(messages)} message(s) to {destination}:\n{moved}"

@@ -15,6 +15,7 @@ gmail:
     - list_gmail_drafts
     - update_gmail_draft
     - delete_gmail_draft
+    - trash_gmail_messages
     - list_gmail_filters
     - manage_gmail_filter
 

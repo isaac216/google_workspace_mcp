@@ -5,7 +5,7 @@ MCP tools for Gmail message search, sending, drafting, labels, and filters. All 
 ## Contents
 - Search & Read: search_gmail_messages, get_gmail_message_content, get_gmail_messages_content_batch, get_gmail_thread_content, get_gmail_threads_content_batch, get_gmail_attachment_content
 - Send & Draft: send_gmail_message, draft_gmail_message, list_gmail_drafts, update_gmail_draft, delete_gmail_draft
-- Label Management: list_gmail_labels, manage_gmail_label, modify_gmail_message_labels, batch_modify_gmail_message_labels
+- Label Management: list_gmail_labels, manage_gmail_label, modify_gmail_message_labels, batch_modify_gmail_message_labels, trash_gmail_messages
 - Filter Management: list_gmail_filters, manage_gmail_filter
 - Tips
 
@@ -179,13 +179,14 @@ Edit a draft in place. Only the given fields change; thread, sender, attachments
 | include_signature | boolean | no | true | Append the Gmail signature to a new `body` |
 
 ### delete_gmail_draft
-Permanently delete one draft (not moved to Trash). Returns the deleted draft's recipients, subject and text. Confirm with the user before deleting a draft you did not create.
+Permanently delete one draft (not moved to Trash). Returns the deleted draft's recipients, subject and text. Claude Code asks the user to approve every call.
 
 | Parameter | Type | Required | Default | Notes |
 |-----------|------|----------|---------|-------|
 | user_google_email | string | yes | | |
 | draft_id | string | yes | | From `list_gmail_drafts` or `draft_gmail_message` |
 | expected_message_id | string | yes | | Message ID of the version you read; not deleted if the draft was saved again since |
+| subject | string | yes | | The draft's exact subject, empty string if none; shown to the user, and nothing is deleted if it does not match |
 
 ---
 
@@ -242,12 +243,21 @@ Add or remove labels on multiple messages, or on every message of whole threads,
 | remove_label_ids | array of strings | no | | Label IDs to remove |
 | verify | boolean | no | true | Read messages back and report which ids actually changed (Gmail silently ignores unknown ids). Set false for very large sweeps. Not needed for thread_ids |
 
-**Common label operations:**
+### trash_gmail_messages
+Move messages to Trash or Spam. Claude Code asks the user to approve every call. Never deletes permanently; undo by removing the `TRASH` or `SPAM` label and adding `INBOX`.
+
+| Parameter | Type | Required | Default | Notes |
+|-----------|------|----------|---------|-------|
+| user_google_email | string | yes | | |
+| messages | object | yes | | Message ID to exact subject (empty string if none), at most 50; nothing is moved if any subject does not match |
+| destination | string | no | trash | `trash` or `spam` |
+
+**Common label operations** (`modify_gmail_message_labels`, `batch_modify_gmail_message_labels`)**:**
 - Archive: remove `"INBOX"`
 - Mark read: remove `"UNREAD"`
 - Mark unread: add `"UNREAD"`
 - Star: add `"STARRED"`
-- Trash: add `"TRASH"`
+- Trash or spam: not possible here, use `trash_gmail_messages`
 
 ---
 

@@ -2174,3 +2174,51 @@ async def fetch_draft_summaries(
             )
         )
     return blocks, response.get("nextPageToken")
+
+
+def draft_subject(existing: bytes) -> str:
+    """Return the decoded subject of a draft's MIME source."""
+    message = BytesParser(policy=default_email_policy).parsebytes(existing)
+    return str(message["Subject"] or "")
+
+
+async def fetch_message_subject(service, message_id: str) -> str:
+    """Return a message's subject, or '' when it has none."""
+    message = await asyncio.to_thread(
+        service.users()
+        .messages()
+        .get(userId="me", id=message_id, format="metadata", metadataHeaders=["Subject"])
+        .execute
+    )
+    for header in message.get("payload", {}).get("headers", []):
+        if header["name"].lower() == "subject":
+            return header["value"]
+    return ""
+
+
+def ensure_subject_matches(label: str, actual: str, claimed: str) -> None:
+    """Refuse a deletion whose approval prompt would have shown the wrong subject.
+
+    Approval prompts show the tool's arguments, and an ID means nothing to the
+    person reading one. The subject does, provided it is the real one.
+    """
+
+    def normalized(subject: str) -> str:
+        return " ".join(subject.split())
+
+    if normalized(actual) != normalized(claimed):
+        raise UserInputError(
+            f"{label} has the subject '{actual}', not '{claimed}', so nothing was "
+            "deleted. Check that this is the one the user means, then retry with "
+            "its exact subject."
+        )
+
+
+def reject_removal_labels(add_label_ids: Optional[Iterable[str]]) -> None:
+    """Keep the labelling tools from deleting mail without asking the user."""
+    removal = {"TRASH", "SPAM"} & {label.upper() for label in add_label_ids or []}
+    if removal:
+        raise UserInputError(
+            f"Adding {' or '.join(sorted(removal))} is not allowed here, because the "
+            "user has to approve it. Use trash_gmail_messages instead."
+        )

@@ -84,6 +84,7 @@ For server options, transport, auth modes, tool filtering, and deployment: [refe
 | List drafts (get a Draft ID) | `list_gmail_drafts` |
 | Edit a draft | `update_gmail_draft` |
 | Delete a draft | `delete_gmail_draft` |
+| Move email to Trash or Spam | `trash_gmail_messages` |
 | Download attachment | `get_gmail_attachment_content` |
 | Add/remove labels (one) | `modify_gmail_message_labels` |
 | Add/remove labels (batch) | `batch_modify_gmail_message_labels` |
