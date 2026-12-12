@@ -117,6 +117,20 @@ async def _call(service, **kwargs):
     return await _unwrap(draft_gmail_message)(service=service, **kwargs)
 
 
+_OPEN_DRAFT_URL = "https://mail.google.com/mail/?authuser=user@example.com#all/"
+
+
+def assert_points_at_saved_version(result):
+    """Every save gives the draft a new message ID, and an editing window that is
+    already open in Gmail keeps the old text, so the result has to link to the new
+    version and say what to do about the window."""
+    assert f"{_OPEN_DRAFT_URL}m-2" in result
+    assert f"{_OPEN_DRAFT_URL}m-1" not in result
+    assert "close that window" in result
+    # Reloading reopens the old message ID, which Gmail shows as a blank message.
+    assert "reload it before editing" not in result
+
+
 class TestActionValidation:
     """Bad action/draft_id combinations fail BEFORE any API call."""
 
@@ -375,9 +389,19 @@ class TestCreateUnchanged:
         assert service.users().drafts().create.call_args.kwargs["userId"] == "me"
         service.users().drafts().update.assert_not_called()
         assert "Draft created" in result and "r-new" in result
-        # The stale-Gmail-tab warning is for UPDATES only: a freshly created draft
+        assert f"{_OPEN_DRAFT_URL}m-1" in result
+        # The open-window warning is for UPDATES only: a freshly created draft
         # has no earlier version for a browser to be holding.
-        assert "refresh before touching it" not in result
+        assert "close that window" not in result
+
+    @pytest.mark.asyncio
+    async def test_no_link_is_made_up_when_gmail_returns_no_message_id(self):
+        service = _mock_service()
+        service.users().drafts().create().execute.return_value = {"id": "r-new"}
+
+        result = await _call(service, subject="Hi", body="B", to="rcpt@example.com")
+
+        assert "mail.google.com" not in result
 
 
 # A stored draft that already carries addressing. drafts.update replaces the
@@ -875,7 +899,7 @@ class TestAddressingOnlyUpdatePatchesInPlace:
             service, action="update", draft_id="r-1", cc="new@example.com"
         )
         assert result.startswith("Draft updated (addressing only)! Draft ID: r-1")
-        assert "reload it" in result
+        assert_points_at_saved_version(result)
 
     @pytest.mark.asyncio
     async def test_passing_a_body_takes_the_rebuild_path(self):
@@ -909,7 +933,7 @@ class TestAddressingOnlyUpdatePatchesInPlace:
         # A's inheritance still applies on that path.
         assert "To: rcpt@example.com" in raw
         assert result.startswith("Draft updated! Draft ID: r-1")
-        assert "reload it" in result
+        assert_points_at_saved_version(result)
 
     @pytest.mark.asyncio
     async def test_create_never_reads_a_draft(self):

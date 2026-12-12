@@ -100,7 +100,6 @@ from gmail.gmail_helpers import (
     _retryable_result_ids,
     _send_as_display_name,
     _signature_html_to_text,
-    _STALE_GMAIL_TAB_WARNING,
     _update_draft_addressing,
     _update_rebuild_reasons,
     _wrap_signature_html,
@@ -123,6 +122,7 @@ from gmail.gmail_helpers import (
     html_to_text_preserving_breaks,
     modify_gmail_thread_labels,
     move_messages,
+    open_draft_hint,
     preview_stored_draft,
     read_gmail_message_page,
     reject_removal_labels,
@@ -3419,7 +3419,9 @@ async def _forward_gmail_message_impl(
             num_retries=GOOGLE_API_WRITE_RETRIES,
         )
         reference = draft_reference(created_draft.get("id"), created_draft)
-        return f"Forward draft created{attachment_info}! {reference}"
+        return f"Forward draft created{attachment_info}! {reference}" + open_draft_hint(
+            created_draft, user_google_email
+        )
 
     # Send the message
     sent_message = await send_message_once(
@@ -3644,6 +3646,9 @@ async def draft_gmail_message(
     drafts via action; delete one with delete_gmail_draft. Supports new, reply, and
     forward drafts with optional attachments. Supports Gmail's "Send As" feature to
     draft from configured alias addresses.
+
+    Creating and updating return a link to the version just saved. Pass it on to the
+    user every time: Gmail does not refresh an editing window that is already open.
 
     To save a forward as a draft for review, pass forward_message_id. The original
     subject, body (quoted with a "Forwarded message" header), and attachments are
@@ -3963,7 +3968,8 @@ async def draft_gmail_message(
         )
         return (
             "Draft updated (addressing only)! "
-            f"{draft_reference(draft_id, updated_draft)}.{_STALE_GMAIL_TAB_WARNING}"
+            f"{draft_reference(draft_id, updated_draft)}."
+            + open_draft_hint(updated_draft, user_google_email, updated=True)
         )
 
     if forward_message_id:
@@ -4219,7 +4225,7 @@ async def draft_gmail_message(
         return (
             f"Draft updated{attachment_info}! "
             f"{draft_reference(draft_id, updated_draft)}.{quote_note}"
-            + _STALE_GMAIL_TAB_WARNING
+            + open_draft_hint(updated_draft, user_google_email, updated=True)
         )
 
     # Create the draft
@@ -4228,7 +4234,9 @@ async def draft_gmail_message(
         num_retries=GOOGLE_API_WRITE_RETRIES,
     )
     reference = draft_reference(created_draft.get("id"), created_draft)
-    return f"Draft created{attachment_info}! {reference}{quote_note}"
+    return f"Draft created{attachment_info}! {reference}{quote_note}" + open_draft_hint(
+        created_draft, user_google_email
+    )
 
 
 def _describe_draft(meta: Dict[str, Any]) -> str:

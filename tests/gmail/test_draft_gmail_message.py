@@ -2007,7 +2007,10 @@ async def test_draft_gmail_message_forward_creates_draft_instead_of_sending():
             "body": {"data": base64.urlsafe_b64encode(b"Numbers inside.").decode()},
         }
     }
-    mock_service.users().drafts().create().execute.return_value = {"id": "draft123"}
+    mock_service.users().drafts().create().execute.return_value = {
+        "id": "draft123",
+        "message": {"id": "m-fwd"},
+    }
 
     result = await _unwrap(draft_gmail_message)(
         service=mock_service,
@@ -2017,7 +2020,10 @@ async def test_draft_gmail_message_forward_creates_draft_instead_of_sending():
         forward_message_id="abc123",
     )
 
-    assert result == "Forward draft created! Draft ID: draft123"
+    assert result.startswith(
+        "Forward draft created! Draft ID: draft123, Message ID: m-fwd"
+    )
+    assert "https://mail.google.com/mail/?authuser=user@example.com#all/m-fwd" in result
     mock_service.users().messages().send().execute.assert_not_called()
     raw = (
         mock_service.users().drafts().create.call_args.kwargs["body"]["message"]["raw"]

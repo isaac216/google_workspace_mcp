@@ -2258,11 +2258,6 @@ _REBUILD_INSTEAD_HINT = (
     "large attachments."
 )
 
-_STALE_GMAIL_TAB_WARNING = (
-    " Note: if the draft is open in Gmail, reload it before editing so the old "
-    "copy is not saved back."
-)
-
 # The only headers an addressing-only update rewrites.
 _PATCHABLE_ADDRESS_HEADERS = ("To", "Cc", "Bcc", "Subject")
 
@@ -2299,6 +2294,31 @@ def draft_reference(draft_id: str, draft: Mapping[str, Any]) -> str:
     message_id = (draft.get("message") or {}).get("id")
     reference = f"Draft ID: {draft_id}"
     return f"{reference}, Message ID: {message_id}" if message_id else reference
+
+
+# Reloading the tab is no way out: the page asks for the old message ID, which the
+# save replaced, and Gmail shows a blank message.
+_OPEN_WINDOW_WARNING = (
+    "\nIf the draft is still open in an editing window in Gmail, ask the user to "
+    "close that window first (the Gmail tab can stay open): it keeps the old text, "
+    "and typing there saves the old text over this version."
+)
+
+
+def open_draft_hint(
+    draft: Mapping[str, Any], user_google_email: str, *, updated: bool = False
+) -> str:
+    """Say how the user gets to see the draft version just saved.
+
+    Gmail gives a draft a new message ID on every save and does not refresh an
+    editing window that is already open, so only a link to the new ID shows it.
+    """
+    warning = _OPEN_WINDOW_WARNING if updated else ""
+    message_id = (draft.get("message") or {}).get("id")
+    if not message_id:
+        return warning
+    url = _generate_gmail_web_url(message_id, user_google_email=user_google_email)
+    return f"\nLink for the user to the version just saved: {url}{warning}"
 
 
 def ensure_draft_unchanged(
