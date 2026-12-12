@@ -212,6 +212,7 @@ async def test_reply_builds_gmail_quote_from_parent():
         thread_id="thread123",
         include_signature=False,
         quote_original=True,
+        original_subject="Project sync",
     )
 
     msg = _decode_bodies(_raw_sent(gmail))
@@ -225,30 +226,6 @@ async def test_reply_builds_gmail_quote_from_parent():
     assert "On Tue, 7 Apr 2026 at 19:19, Ada Lovelace" in msg
     assert "<div>Original line</div>" in msg
     assert "> Original line" in msg
-
-
-@pytest.mark.asyncio
-async def test_reply_without_parent_sends_without_quote():
-    gmail = _gmail_service()
-    gmail.users().threads().get().execute.side_effect = RuntimeError("fetch failed")
-
-    result = await _unwrap(send_gmail_message)(
-        service=gmail,
-        user_google_email="grace@example.org",
-        to="ada@example.com",
-        subject="Project sync",
-        body="Thanks!",
-        thread_id="thread123",
-        include_signature=False,
-        quote_original=True,
-    )
-
-    msg = _decode_bodies(_raw_sent(gmail))
-    assert "Email sent" in result
-    assert "gmail_quote_container" not in msg
-    # Still multipart with both parts.
-    assert 'text/plain; charset="UTF-8"' in msg
-    assert 'text/html; charset="UTF-8"' in msg
 
 
 @pytest.mark.asyncio

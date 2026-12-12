@@ -2643,13 +2643,63 @@ async def _update_draft_addressing(
     )
 
 
-async def _send_existing_draft(service, draft_id: str) -> Dict[str, Any]:
-    """Send a stored draft via drafts.send, without retries."""
-    try:
-        return await send_message_once(
-            service.users().drafts().send(userId="me", body={"id": draft_id})
+# What the person approving a send gets to see
+
+# They see the tool's arguments and nothing else, so anything the server would
+# fill in by itself is refused, and anything named by an ID has to be described.
+
+
+def ensure_send_names_everything(
+    *,
+    to: Optional[str],
+    subject: Optional[str],
+    reply_all: bool,
+    draft_id: Optional[str],
+) -> None:
+    """Refuse a send whose recipients, subject or content come from elsewhere."""
+    if draft_id:
+        raise UserInputError(
+            "Nothing was sent. draft_id is not accepted: the user approving the send "
+            "would see only an ID, not the recipients, text and attachments. Let the "
+            "user send the draft in Gmail, or read it and pass its to, cc, bcc, "
+            "subject, body, attachments and thread_id here, then remove it with "
+            "delete_gmail_draft."
         )
-    except HttpError as exc:
-        if _http_error_status(exc) == 404:
-            raise _draft_not_found(draft_id) from exc
-        raise
+    if reply_all:
+        raise UserInputError(
+            "Nothing was sent. reply_all is not accepted: the user approving the send "
+            "cannot see who it adds. Read the thread and pass every recipient in 'to' "
+            "and 'cc'."
+        )
+    missing = [
+        name
+        for name, value in (("to", to), ("subject", subject))
+        if not (value or "").strip()
+    ]
+    if missing:
+        raise UserInputError(
+            f"Nothing was sent. Pass {' and '.join(repr(name) for name in missing)} "
+            "explicitly, also for a reply or a forward, so the user approving the "
+            "send can see it."
+        )
+
+
+def ensure_original_is_shown(subject: Optional[str], shown: Optional[str]) -> None:
+    """Refuse to forward or quote a message other than the one the prompt named."""
+    actual = subject or ""
+    if shown is None or " ".join(shown.split()) != " ".join(actual.split()):
+        raise UserInputError(
+            f"Nothing was sent. The original message's subject is '{actual}'. Check "
+            "that it is the one the user means, then pass exactly that as "
+            "'original_subject'."
+        )
+
+
+def ensure_attachments_are_shown(names: List[str], shown: Optional[List[str]]) -> None:
+    """Refuse a forward carrying files other than the ones the prompt named."""
+    if sorted(names) != sorted(shown or []):
+        raise UserInputError(
+            f"Nothing was sent. The original message's attachments are {names}. Pass "
+            "exactly these as 'original_attachments', or set "
+            "include_forwarded_attachments to false."
+        )

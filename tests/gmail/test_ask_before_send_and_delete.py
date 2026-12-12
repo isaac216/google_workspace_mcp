@@ -56,7 +56,6 @@ def test_every_tool_holding_the_send_scope_asks():
 # tool reaching it asks, and whether its arguments show what will happen.
 REVIEWED_CALLS = {
     ("send_gmail_message", "messages.send"),
-    ("_send_existing_draft", "drafts.send"),  # send_gmail_message(draft_id=...)
     ("_forward_gmail_message_impl", "messages.send"),  # sends for the tool above only
     ("delete_gmail_draft", "drafts.delete"),
     ("_move_message", "messages.trash"),  # trash_gmail_messages

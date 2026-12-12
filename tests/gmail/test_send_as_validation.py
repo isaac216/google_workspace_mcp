@@ -192,6 +192,7 @@ async def test_forward_rejects_an_alias_that_is_not_configured(tool):
             service=service,
             user_google_email="primary@example.com",
             to="recipient@example.com",
+            subject="Fwd: hi",
             forward_message_id="orig_1",
             from_email="nobody@example.com",
         )

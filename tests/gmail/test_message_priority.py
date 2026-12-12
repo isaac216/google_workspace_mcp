@@ -142,6 +142,8 @@ async def test_tools_carry_priority_on_every_assembly_path(
     attachments: list[dict[str, str]] | None,
 ) -> None:
     service = _service()
+    if tool is send_gmail_message and "forward_message_id" in content:
+        content = {**content, "subject": "Fwd: Hi", "original_subject": "Original"}
 
     await _unwrap(tool)(
         service=service,

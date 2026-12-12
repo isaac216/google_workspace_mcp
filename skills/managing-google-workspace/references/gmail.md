@@ -99,10 +99,12 @@ Download an attachment to local disk (stdio mode) or get a temporary URL (HTTP m
 ### send_gmail_message
 Send an email. Supports new messages, replies, forwards, HTML, attachments, CC/BCC, and Send As aliases. Sends immediately; Gmail's API cannot schedule a send.
 
+Claude Code asks the user to approve every call, and the prompt shows only the arguments. The server therefore refuses a send that would add something they do not show, and says what the real value is. Correct the arguments and call again.
+
 | Parameter | Type | Required | Default | Notes |
 |-----------|------|----------|---------|-------|
-| to | string | conditional | | Recipient address. Required unless reply_all derives it; always required when forwarding |
-| subject | string | conditional | | Required for a new message. Optional when replying with thread_id (inherited, "Re:" added if absent) or forwarding (defaults to "Fwd: <original subject>") |
+| to | string | yes | | Recipient address, also for replies and forwards |
+| subject | string | yes | | Also for replies ("Re:" is added if absent) and forwards |
 | body | string | conditional | | Plain text or HTML content. Required unless forwarding, where it is an optional note prepended above the original |
 | body_format | string | no | "plain" | "plain" or "html" |
 | direction | string | no | "auto" | Base text direction: "auto" (from the first strong character), "ltr" or "rtl". On a forward it orients the note |
@@ -116,16 +118,19 @@ Send an email. Supports new messages, replies, forwards, HTML, attachments, CC/B
 | thread_id | string | no | | Thread ID for replies; defaults to its latest non-draft, non-trash message with an RFC `Message-ID` |
 | in_reply_to | string | no | | RFC Message-ID of a specific reply target; omit to reply to the latest eligible message |
 | references | string | no | | Optional Message-ID ancestry chain; normally derived from thread_id |
-| reply_all | boolean | no | false | Derive recipients from the thread: To = sender being replied to, Cc = other participants (minus you and from_email). Requires thread_id; explicit to/cc win |
-| quote_original | boolean | no | false | Quote the message being replied to, as Gmail web does (requires thread_id); if the quote cannot be built the result says why |
+| reply_all | boolean | no | false | Not accepted when sending: read the thread and list every recipient in to and cc |
+| quote_original | boolean | no | false | Quote the message being replied to, as Gmail web does (requires thread_id and original_subject); if the quote cannot be built the result says why |
+| original_subject | string | conditional | | Required with forward_message_id or quote_original: exact subject of that message, empty string if none; nothing is sent if it does not match |
+| original_attachments | array of strings | conditional | | Required when forwarding a message with attachments, unless include_forwarded_attachments is false: the file names of all of them; nothing is sent if they do not match |
 | include_signature | boolean | no | true | Append Gmail signature if available |
 | attachments | array | no | | See attachment format below |
 | priority | string | no | normal | `high` or `low` adds Importance / X-Priority / Priority headers that Outlook, Apple Mail and Thunderbird display; Gmail does not show them |
-| draft_id | string | no | | Send an existing draft as-is; pass no other content arguments. Needs the gmail.compose scope |
+| draft_id | string | no | | Not accepted: the prompt would show only an ID. Let the user send the draft in Gmail, or pass its content here |
 
 **Attachment format** (each item is an object):
 - **File path**: `{"path": "path/to/file.pdf"}` -- optionally add `"filename"` and `"mime_type"`. Use forward slashes on all platforms
 - **Base64 content**: `{"content": "base64data", "filename": "doc.pdf"}` -- optionally add `"mime_type"` (must be standard base64, not urlsafe)
+- **Link from this server** (`/attachments/...`): `{"url": "...", "filename": "doc.pdf"}` -- when sending, `"filename"` must be the stored file's name, because the link alone does not show it
 
 ### draft_gmail_message
 Create, update, or list drafts. Creating has the same capabilities as send (including forwards and reply_all). To delete one, use `delete_gmail_draft`.
@@ -301,9 +306,9 @@ Create, delete, update, or apply a filter. Update recreates the filter (Gmail ha
 
 ### Drafts vs Send
 - Use `draft_gmail_message` when you want the user to review before sending. It supports `include_signature` (auto-appends Gmail signature) and `quote_original` (includes quoted reply text).
-- Use `send_gmail_message` for immediate delivery, or `send_gmail_message(draft_id=...)` to send a reviewed draft exactly as it stands.
+- Use `send_gmail_message` for immediate delivery. It does not send drafts by ID: a draft reviewed in Gmail is sent there by the user.
 - To revise a draft, use `draft_gmail_message(action="update", draft_id=..., expected_message_id=...)` instead of creating a second draft. If it is refused because the draft was saved again, read the new version with `get_gmail_message_content` first: the user may have edited it in Gmail.
-- To forward, pass `forward_message_id` to either tool; the original subject, quoted body and (by default) attachments are carried over, and `body` becomes an optional note.
+- To forward, pass `forward_message_id` to either tool; the quoted body and (by default) attachments are carried over, and `body` becomes an optional note. A draft also takes over the subject; a send needs `subject`, `original_subject` and `original_attachments`.
 
 ### Attachments
 - To find attachments, read the message with `get_gmail_message_content` -- attachment IDs are listed in the response.

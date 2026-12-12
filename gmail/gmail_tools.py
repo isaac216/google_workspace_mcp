@@ -58,7 +58,6 @@ from core.server import server
 from core.telemetry import record_degraded_failure
 from auth.scopes import (
     GMAIL_SEND_SCOPE,
-    GMAIL_COMPOSE_SCOPE,
     GMAIL_DRAFTS_CREATE_SCOPE,
     GMAIL_DRAFTS_SCOPE,
     GMAIL_MODIFY_SCOPE,
@@ -101,7 +100,6 @@ from gmail.gmail_helpers import (
     _resolve_reply_quote,
     _retryable_result_ids,
     _send_as_display_name,
-    _send_existing_draft,
     _signature_html_to_text,
     _update_draft_addressing,
     _update_rebuild_reasons,
@@ -112,7 +110,10 @@ from gmail.gmail_helpers import (
     decode_part_body,
     draft_needs_stored_parts,
     draft_reference,
+    ensure_attachments_are_shown,
     ensure_draft_unchanged,
+    ensure_original_is_shown,
+    ensure_send_names_everything,
     ensure_subject_matches,
     fetch_attachment_backed_bodies,
     format_filter_apply_result,
@@ -1246,6 +1247,22 @@ def _try_read_local_attachment(url: str) -> Optional[tuple[bytes, str, Optional[
         metadata["filename"],
         metadata.get("mime_type"),
     )
+
+
+def _ensure_linked_files_are_named(attachments: Optional[List[Dict[str, Any]]]) -> None:
+    """Refuse to send a file behind one of this server's links under another name.
+
+    Such a link ends in a random ID, so the file name is all the user approving
+    the send has to go by. Other links and paths show where the file comes from.
+    """
+    for attachment in attachments or []:
+        local = resolve_local_attachment(attachment.get("url") or "")
+        if local and attachment.get("filename") != local[1]["filename"]:
+            raise UserInputError(
+                f"Nothing was sent. The file behind {attachment['url']} is "
+                f"'{local[1]['filename']}'. Pass exactly that as its 'filename', so "
+                "the user approving the send can see it."
+            )
 
 
 async def _resolve_url_attachments(
@@ -2680,13 +2697,13 @@ async def send_gmail_message(
     to: Annotated[
         Optional[str],
         Field(
-            description="Recipient email address. Optional when replying with reply_all=True, which derives it from the thread.",
+            description="Recipient email address. Always required, also for replies and forwards.",
         ),
     ] = None,
     subject: Annotated[
         Optional[str],
         Field(
-            description="Email subject. Required for a new message. Optional when replying with thread_id (inherits the parent message's subject, adding 'Re:' only if absent) or when forwarding (defaults to 'Fwd: <original subject>').",
+            description="Email subject. Always required, also for replies and forwards. A reply gets 'Re:' added if absent.",
         ),
     ] = None,
     body: Annotated[
@@ -2704,7 +2721,7 @@ async def send_gmail_message(
     forward_message_id: Annotated[
         Optional[str],
         Field(
-            description="Set to a Gmail message ID to forward that message instead of composing a new one. The original subject, body, and (optionally) attachments are carried over; 'body' becomes an optional note prepended to the forward.",
+            description="Set to a Gmail message ID to forward that message instead of composing a new one. The original body and (optionally) attachments are carried over; 'body' becomes an optional note prepended to the forward. Needs original_subject, and original_attachments if it has any.",
         ),
     ] = None,
     include_forwarded_attachments: Annotated[
@@ -2767,7 +2784,7 @@ async def send_gmail_message(
     quote_original: Annotated[
         bool,
         Field(
-            description="Whether to include the message being replied to as a quoted original, as Gmail web does. Only has an effect when thread_id is provided. Defaults to false; pass true on replies whose recipients should see the earlier message.",
+            description="Whether to include the message being replied to as a quoted original, as Gmail web does. Only has an effect when thread_id is provided, and needs original_subject. Defaults to false; pass true on replies whose recipients should see the earlier message.",
         ),
     ] = False,
     reply_all: Annotated[
@@ -2782,34 +2799,46 @@ async def send_gmail_message(
     draft_id: Annotated[
         Optional[str],
         Field(
-            description="Send this existing draft as it stands instead of composing; pass no content or addressing arguments with it.",
+            description="Not accepted: the user approving the send would see only an ID. Let the user send the draft in Gmail, or pass its content here.",
+        ),
+    ] = None,
+    original_subject: Annotated[
+        Optional[str],
+        Field(
+            description="Required with forward_message_id or quote_original: the exact subject of the message being forwarded or quoted ('' if it has none), so the user sees what goes out. Nothing is sent if it does not match.",
+        ),
+    ] = None,
+    original_attachments: Annotated[
+        Optional[StringList],
+        Field(
+            description="Required when forwarding a message that has attachments, unless include_forwarded_attachments is false: the file names of all of them, so the user sees what goes out. Nothing is sent if they do not match.",
         ),
     ] = None,
 ) -> str:
     """
     Sends an email using the user's Gmail account. Supports new emails, replies, and
-    forwards, with optional attachments, or sends an existing draft as it stands
-    via draft_id. Supports Gmail's "Send As" feature to send from configured alias
-    addresses.
+    forwards, with optional attachments. Supports Gmail's "Send As" feature to send
+    from configured alias addresses.
 
-    To forward an existing message, pass forward_message_id. The original subject,
-    body (quoted with a "Forwarded message" header), and attachments are carried over.
-    In forward mode, body (if any) is prepended as a note and subject is optional.
-    Threading, reply, and signature options do not apply when forwarding.
+    The user is asked to approve every call and sees only the arguments, so they must
+    show everything that goes out: to and subject are always required, reply_all and
+    draft_id are refused, and a forwarded or quoted message is named by its subject
+    and attachments. A refusal gives the real values to pass.
+
+    To forward an existing message, pass forward_message_id. The original body (quoted
+    with a "Forwarded message" header) and attachments are carried over. In forward
+    mode, body (if any) is prepended as a note. Threading, reply, and signature options
+    do not apply when forwarding.
 
     THIS TOOL SENDS IMMEDIATELY AND CANNOT SCHEDULE. Gmail's REST API exposes no
     send-time parameter; Schedule send is a web-UI feature with no API equivalent,
     so no argument to this tool can defer delivery. Never tell a user a message
     was scheduled. For "prepare now, deliver later", compose the message with
-    draft_gmail_message and have an external scheduler call this tool again with
-    that draft_id at the chosen time.
-    Alternatively, let the user schedule that draft in the Gmail UI.
+    draft_gmail_message and let the user schedule that draft in the Gmail UI.
 
     Args:
         to (str): Recipient email address.
-        subject (str): Email subject. Required for a new message. Optional when replying
-            with thread_id (inherits the parent message's subject) or forwarding (then
-            defaults to 'Fwd: <original subject>').
+        subject (str): Email subject. Always required, also for replies and forwards.
         body (str): Email body content. Required unless forwarding (then an optional prepended note).
         body_format (Literal['plain', 'html']): Body format (and prepended note format when forwarding). Defaults to 'plain'.
         forward_message_id (Optional[str]): Gmail message ID to forward. When set, the tool forwards that message.
@@ -2846,15 +2875,13 @@ async def send_gmail_message(
             original, as Gmail web does. Only has an effect when thread_id is provided.
             Defaults to False. When the quote cannot be built, the reply still sends and the
             result says why it was left out.
-        reply_all (bool): Whether to derive reply-all recipients from the thread: To = the
-            sender being replied to, Cc = the other participants, excluding the authenticated
-            account and from_email. Requires thread_id. Explicit to/cc win over the derived
-            values; when cc is omitted, the sender being replied to is added to the derived Cc
-            unless they are already in To (so an explicit 'to' that redirects the reply still
-            keeps them on it).
+        reply_all (bool): Not accepted when sending; pass every recipient in to and cc.
         priority (str): 'high' or 'low' adds priority headers. Defaults to 'normal'.
-        draft_id (Optional[str]): Send this existing draft as it stands. Needs the
-            gmail.compose scope and takes no content or addressing arguments.
+        draft_id (Optional[str]): Not accepted; pass the draft's content instead.
+        original_subject (Optional[str]): Exact subject of the message being forwarded
+            or quoted. Required in both cases.
+        original_attachments (Optional[List[str]]): File names of the forwarded
+            message's attachments. Required when they are carried over.
 
     Returns:
         str: Confirmation message with the sent email's message ID.
@@ -2862,9 +2889,6 @@ async def send_gmail_message(
     Examples:
         # Send a new email
         send_gmail_message(to="user@example.com", subject="Hello", body="Hi there!")
-
-        # Send an existing draft as it stands
-        send_gmail_message(draft_id="r-123")
 
         # Send with a custom display name
         send_gmail_message(to="user@example.com", subject="Hello", body="Hi there!", from_name="John Doe")
@@ -2924,78 +2948,45 @@ async def send_gmail_message(
             thread_id="thread_123"
         )
 
-        # Send a reply-all with the original quoted, deriving headers and
-        # recipients from the thread
+        # Reply to everyone with the original quoted: list all recipients
         send_gmail_message(
+            to="alice@example.com",
+            cc="bob@example.com, carol@example.com",
             subject="Re: Meeting tomorrow",
             body="Thanks for the update!",
             thread_id="thread_123",
-            reply_all=True,
-            quote_original=True
+            quote_original=True,
+            original_subject="Meeting tomorrow"
         )
 
-        # Forward a message with a note
+        # Forward a message with a note and its attachments
         send_gmail_message(
             to="user@example.com",
+            subject="Fwd: Q3 report",
             forward_message_id="abc123",
+            original_subject="Q3 report",
+            original_attachments=["q3.pdf"],
             body="FYI - see below."
         )
 
         # Forward without the original attachments
         send_gmail_message(
             to="user@example.com",
+            subject="Fwd: Q3 report",
             forward_message_id="abc123",
+            original_subject="Q3 report",
             include_forwarded_attachments=False
         )
     """
-    if draft_id:
-        supplied = sorted(
-            name
-            for name, value in {
-                "to": to,
-                "subject": subject,
-                "body": body,
-                "cc": cc,
-                "bcc": bcc,
-                "from_name": from_name,
-                "from_email": from_email,
-                "thread_id": thread_id,
-                "in_reply_to": in_reply_to,
-                "references": references,
-                "attachments": attachments,
-                "forward_message_id": forward_message_id,
-                "reply_all": reply_all,
-                "quote_original": quote_original,
-                "priority": priority != "normal",
-            }.items()
-            if value
-        )
-        if supplied:
-            raise UserInputError(
-                "draft_id sends the draft as it stands and cannot be combined with "
-                f"{', '.join(supplied)}. Change the draft first with "
-                "draft_gmail_message(action='update')."
-            )
-        # Checked here, not in the decorator, so ordinary sends need no re-consent.
-        if _lacks_granted_scope(service, GMAIL_COMPOSE_SCOPE):
-            raise UserInputError(
-                "Sending a draft uses drafts.send, which needs the gmail.compose "
-                "scope, and this credential was not granted it."
-            )
-        sent = await _send_existing_draft(service, draft_id)
-        return f"Draft {draft_id} sent! Message ID: {sent.get('id')}"
-
+    ensure_send_names_everything(
+        to=to, subject=subject, reply_all=reply_all, draft_id=draft_id
+    )
+    _ensure_linked_files_are_named(attachments)
     _reject_entity_escaped_html_body(body, body_format)
 
     # Forwarding reuses the original message's content, so it follows a dedicated
     # path that fetches and quotes the source message.
     if forward_message_id:
-        # 'to' is optional on the signature only so a reply_all send can derive it;
-        # a forward has no thread to derive from, so it still requires one.
-        if not to:
-            raise UserInputError(
-                "'to' is required when forwarding via 'forward_message_id'."
-            )
         logger.info(
             f"[send_gmail_message] Forwarding message '{forward_message_id}' for '{user_google_email}'"
         )
@@ -3006,6 +2997,21 @@ async def send_gmail_message(
             from_name = from_name or sender_display_name or None
         elif not from_name:
             from_name = await _send_as_display_name(service, user_google_email) or None
+        original_message = await asyncio.to_thread(
+            service.users()
+            .messages()
+            .get(userId="me", id=forward_message_id, format="full")
+            .execute
+        )
+        payload = original_message.get("payload", {})
+        ensure_original_is_shown(
+            _extract_headers(payload, ["Subject"]).get("Subject"), original_subject
+        )
+        if include_forwarded_attachments:
+            ensure_attachments_are_shown(
+                [a["filename"] for a in _extract_attachments(payload)],
+                original_attachments,
+            )
         return await _forward_gmail_message_impl(
             service=service,
             message_id=forward_message_id,
@@ -3022,25 +3028,12 @@ async def send_gmail_message(
             user_google_email=user_google_email,
             direction=direction,
             priority=priority,
+            original_message=original_message,
         )
 
-    if body is None or (not thread_id and not (subject or "").strip()):
+    if body is None:
         raise UserInputError(
-            "'body' is required, and 'subject' is required unless replying with "
-            "thread_id (it is then inherited from the parent message) or "
-            "forwarding via 'forward_message_id'."
-        )
-
-    if reply_all and not thread_id:
-        raise UserInputError(
-            "'reply_all' requires a thread_id: the recipients are derived from "
-            "the message being replied to."
-        )
-
-    if not to and not (thread_id and reply_all):
-        raise UserInputError(
-            "'to' is required unless replying with reply_all=True and a thread_id, "
-            "which derives the recipients from the thread."
+            "'body' is required unless forwarding via 'forward_message_id'."
         )
 
     logger.info(
@@ -3066,17 +3059,11 @@ async def send_gmail_message(
         sender_display_name = await _send_as_display_name(service, sender_email)
     from_name = from_name or sender_display_name or None
 
-    # A reply's headers, recipients and quoted original are all derivable from the
-    # thread, so a caller should not have to assemble them by hand. Mirrors
-    # draft_gmail_message; one thread fetch serves all three.
+    # A reply's headers and quoted original are derivable from the thread, so a
+    # caller should not have to assemble them by hand. Mirrors draft_gmail_message;
+    # one thread fetch serves both.
     reply_context = None
-    if thread_id and (
-        quote_original
-        or reply_all
-        or not (subject or "").strip()
-        or not in_reply_to
-        or not references
-    ):
+    if thread_id and (quote_original or not in_reply_to or not references):
         reply_context = await _fetch_thread_reply_context(
             service,
             thread_id,
@@ -3093,22 +3080,14 @@ async def send_gmail_message(
             target_reply,
         )
 
-    if reply_all:
+    if thread_id and quote_original:
         if not target_reply:
             raise UserInputError(
-                f"Could not load the message to reply to in thread '{thread_id}', "
-                "so reply-all recipients cannot be derived. Retry, or pass 'to' "
-                "and 'cc' explicitly without 'reply_all'."
+                "Nothing was sent. The message to quote could not be loaded from "
+                f"thread '{thread_id}', so it cannot be compared with what the user "
+                "approved. Retry, or send without quote_original."
             )
-        to, cc = _derive_reply_all_recipients(
-            target_reply, {user_google_email, sender_email}, to, cc
-        )
-    if not to:
-        raise UserInputError(
-            f"Could not derive a recipient from thread '{thread_id}'. Pass 'to' explicitly."
-        )
-    if thread_id and not (subject or "").strip():
-        subject = _inherit_reply_subject(thread_id, target_reply)
+        ensure_original_is_shown(target_reply.get("subject"), original_subject)
 
     if body_format == "html":
         # Bare newlines between text are invisible to HTML renderers; callers
@@ -3294,21 +3273,23 @@ async def _forward_gmail_message_impl(
     as_draft: bool = False,
     attachments: Optional[List[Dict[str, Any]]] = None,
     priority: MessagePriority = "normal",
+    original_message: Optional[Dict[str, Any]] = None,
 ) -> str:
     """Build a forward of an existing Gmail message and send it or save it as a draft.
 
     Shared by the forward paths of send_gmail_message and draft_gmail_message. An
     explicit ``subject`` overrides the auto-derived 'Fwd: <original subject>'.
     ``direction`` sets the base text direction of the prepended note ('auto'
-    detects it from the note text).
+    detects it from the note text). ``original_message`` is the full message when
+    the caller has already read it, so what it checked is what gets forwarded.
     """
-    # Fetch the original message with full payload
-    original_message = await asyncio.to_thread(
-        service.users()
-        .messages()
-        .get(userId="me", id=message_id, format="full")
-        .execute
-    )
+    if original_message is None:
+        original_message = await asyncio.to_thread(
+            service.users()
+            .messages()
+            .get(userId="me", id=message_id, format="full")
+            .execute
+        )
     body_errors = await fetch_attachment_backed_bodies(service, [original_message])
     if body_errors:
         raise ToolExecutionError(
@@ -3623,9 +3604,8 @@ async def draft_gmail_message(
     SCHEDULED SEND IS NOT AVAILABLE. Gmail's REST API exposes no send-time
     parameter; the Schedule send feature is web-UI only, and a message cannot be
     placed in the Scheduled folder through the API. Do not claim a message was
-    scheduled. To deliver at a chosen time, create a draft and have an external
-    scheduler call send_gmail_message(draft_id=...) then. Alternatively, let the
-    user schedule the draft in the Gmail UI.
+    scheduled. To deliver at a chosen time, create a draft and let the user schedule
+    it in the Gmail UI.
 
     Args:
         user_google_email (str): The user's Google email address. Required for authentication.

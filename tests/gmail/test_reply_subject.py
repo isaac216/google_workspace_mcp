@@ -116,58 +116,6 @@ def test_prepare_gmail_message_does_not_double_re_behind_list_tag():
 
 
 @pytest.mark.asyncio
-async def test_send_reply_inherits_parent_subject_when_omitted():
-    service = _service_with_parent("Project sync")
-
-    await _unwrap(send_gmail_message)(
-        service=service,
-        user_google_email="you@example.org",
-        to="ada@example.com",
-        body="Thanks!",
-        thread_id="thread123",
-        include_signature=False,
-    )
-
-    assert _sent_subject(service) == "Re: Project sync"
-
-
-@pytest.mark.asyncio
-async def test_send_reply_inherited_subject_keeps_tags_and_single_re():
-    parent = "[list] Re: RE: Project status [#123]"
-    service = _service_with_parent(parent)
-
-    await _unwrap(send_gmail_message)(
-        service=service,
-        user_google_email="you@example.org",
-        to="ada@example.com",
-        body="Thanks!",
-        thread_id="thread123",
-        include_signature=False,
-    )
-
-    assert _sent_subject(service) == parent
-
-
-@pytest.mark.asyncio
-async def test_send_reply_inherits_subject_even_with_explicit_reply_headers():
-    """Both reply headers supplied: the thread must still be fetched for the subject."""
-    service = _service_with_parent("Project sync")
-
-    await _unwrap(send_gmail_message)(
-        service=service,
-        user_google_email="you@example.org",
-        to="ada@example.com",
-        body="Thanks!",
-        thread_id="thread123",
-        in_reply_to="<parent@example.com>",
-        references="<parent@example.com>",
-        include_signature=False,
-    )
-
-    assert _sent_subject(service) == "Re: Project sync"
-
-
-@pytest.mark.asyncio
 async def test_send_explicit_reply_subject_wins_over_parent():
     service = _service_with_parent("Project sync")
 
@@ -200,22 +148,6 @@ async def test_send_new_message_still_requires_subject():
 
 
 @pytest.mark.asyncio
-async def test_send_reply_without_inheritable_subject_raises():
-    service = _service_with_parent("")
-
-    with pytest.raises(UserInputError, match="subject"):
-        await _unwrap(send_gmail_message)(
-            service=service,
-            user_google_email="you@example.org",
-            to="ada@example.com",
-            body="Thanks!",
-            thread_id="thread123",
-            include_signature=False,
-        )
-    service.users().messages().send.assert_not_called()
-
-
-@pytest.mark.asyncio
 async def test_draft_reply_inherits_subject_even_with_explicit_reply_headers():
     service = _service_with_parent("[list] Re: Project status")
 
@@ -232,41 +164,6 @@ async def test_draft_reply_inherits_subject_even_with_explicit_reply_headers():
     )
 
     assert _drafted_subject(service) == "[list] Re: Project status"
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("subject", ["", "   "])
-async def test_send_reply_blank_subject_without_inheritable_subject_raises(subject):
-    service = _service_with_parent("")
-
-    with pytest.raises(UserInputError, match="subject"):
-        await _unwrap(send_gmail_message)(
-            service=service,
-            user_google_email="you@example.org",
-            to="ada@example.com",
-            subject=subject,
-            body="Thanks!",
-            thread_id="thread123",
-            include_signature=False,
-        )
-    service.users().messages().send.assert_not_called()
-
-
-@pytest.mark.asyncio
-async def test_send_reply_whitespace_subject_inherits_parent_subject():
-    service = _service_with_parent("Project sync")
-
-    await _unwrap(send_gmail_message)(
-        service=service,
-        user_google_email="you@example.org",
-        to="ada@example.com",
-        subject="   ",
-        body="Thanks!",
-        thread_id="thread123",
-        include_signature=False,
-    )
-
-    assert _sent_subject(service) == "Re: Project sync"
 
 
 @pytest.mark.asyncio

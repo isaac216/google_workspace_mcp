@@ -131,6 +131,13 @@ def _unfold(value: str) -> str:
     return " ".join(value.split())
 
 
+def _shown(tool, **extra) -> dict[str, Any]:
+    """What a send has to name about the message it forwards or quotes."""
+    if tool is draft_gmail_message:
+        return {}
+    return {"original_subject": "Meeting tomorrow", **extra}
+
+
 def _mock_gmail_service():
     """Return a Gmail service double with the account's default Send-As entry."""
     service = Mock()
@@ -1778,6 +1785,7 @@ async def test_send_gmail_message_quotes_original_when_requested():
         body="Thanks for the update.",
         thread_id="thread123",
         quote_original=True,
+        original_subject="Meeting tomorrow",
         include_signature=False,
     )
 
@@ -1791,51 +1799,9 @@ async def test_send_gmail_message_quotes_original_when_requested():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "cc, expected_cc",
-    [
-        (None, "bob@example.com, carol@example.com"),
-        ("", None),
-        ("explicit@example.com", "explicit@example.com"),
-    ],
-)
-async def test_send_gmail_message_reply_all_derives_recipients(cc, expected_cc):
+async def test_draft_gmail_message_reply_all_prefers_reply_to_and_explicit_cc():
     mock_service = _mock_gmail_service()
-    mock_service.users().messages().send().execute.return_value = {"id": "sent_reply"}
-    mock_service.users().threads().get().execute.return_value = {
-        "messages": [
-            _thread_message(
-                "<msg1@example.com>",
-                from_value="Alice Example <alice@example.com>",
-                to_value="user@example.com, bob@example.com",
-                cc_value="carol@example.com",
-            )
-        ]
-    }
-
-    await _unwrap(send_gmail_message)(
-        service=mock_service,
-        user_google_email="user@example.com",
-        subject="Re: Meeting tomorrow",
-        body="Thanks all.",
-        thread_id="thread123",
-        reply_all=True,
-        cc=cc,
-        include_signature=False,
-    )
-
-    send_kwargs = (
-        mock_service.users.return_value.messages.return_value.send.call_args.kwargs
-    )
-    parsed = _parse_raw_message(send_kwargs["body"]["raw"])
-    assert parsed["To"] == "alice@example.com"
-    assert parsed["Cc"] == expected_cc
-
-
-@pytest.mark.asyncio
-async def test_send_gmail_message_reply_all_prefers_reply_to_and_explicit_cc():
-    mock_service = _mock_gmail_service()
-    mock_service.users().messages().send().execute.return_value = {"id": "sent_reply"}
+    mock_service.users().drafts().create().execute.return_value = {"id": "draft_reply"}
     mock_service.users().threads().get().execute.return_value = {
         "messages": [
             _thread_message(
@@ -1847,7 +1813,7 @@ async def test_send_gmail_message_reply_all_prefers_reply_to_and_explicit_cc():
         ]
     }
 
-    await _unwrap(send_gmail_message)(
+    await _unwrap(draft_gmail_message)(
         service=mock_service,
         user_google_email="user@example.com",
         subject="Re: Meeting tomorrow",
@@ -1858,18 +1824,62 @@ async def test_send_gmail_message_reply_all_prefers_reply_to_and_explicit_cc():
         include_signature=False,
     )
 
-    send_kwargs = (
-        mock_service.users.return_value.messages.return_value.send.call_args.kwargs
+    create_kwargs = (
+        mock_service.users.return_value.drafts.return_value.create.call_args.kwargs
     )
-    parsed = _parse_raw_message(send_kwargs["body"]["raw"])
+    parsed = _parse_raw_message(create_kwargs["body"]["message"]["raw"])
     assert parsed["To"] == "alice@example.com"
     assert parsed["Cc"] == "explicit@example.com"
 
 
 @pytest.mark.asyncio
-async def test_send_gmail_message_reply_all_moves_sender_to_cc_when_to_is_explicit():
+@pytest.mark.parametrize(
+    "sender, extra",
+    [
+        ("user@example.com", {}),
+        ("Alias <alias@example.com>", {"from_email": "alias@example.com"}),
+    ],
+    ids=["account", "alias"],
+)
+async def test_draft_gmail_message_reply_all_never_addresses_the_sender_itself(
+    sender, extra
+):
     mock_service = _mock_gmail_service()
-    mock_service.users().messages().send().execute.return_value = {"id": "sent_reply"}
+    mock_service.users().drafts().create().execute.return_value = {"id": "draft_reply"}
+    mock_service.users().threads().get().execute.return_value = {
+        "messages": [
+            _thread_message(
+                "<msg1@example.com>",
+                from_value=sender,
+                to_value="alice@example.com",
+                cc_value="bob@example.com",
+            )
+        ]
+    }
+
+    await _unwrap(draft_gmail_message)(
+        service=mock_service,
+        user_google_email="user@example.com",
+        subject="Re: Meeting tomorrow",
+        body="One more thing.",
+        thread_id="thread123",
+        reply_all=True,
+        include_signature=False,
+        **extra,
+    )
+
+    create_kwargs = (
+        mock_service.users.return_value.drafts.return_value.create.call_args.kwargs
+    )
+    parsed = _parse_raw_message(create_kwargs["body"]["message"]["raw"])
+    assert parsed["To"] is None
+    assert parsed["Cc"] == "alice@example.com, bob@example.com"
+
+
+@pytest.mark.asyncio
+async def test_draft_gmail_message_reply_all_moves_sender_to_cc_when_to_is_explicit():
+    mock_service = _mock_gmail_service()
+    mock_service.users().drafts().create().execute.return_value = {"id": "draft_reply"}
     mock_service.users().threads().get().execute.return_value = {
         "messages": [
             _thread_message(
@@ -1881,7 +1891,7 @@ async def test_send_gmail_message_reply_all_moves_sender_to_cc_when_to_is_explic
         ]
     }
 
-    await _unwrap(send_gmail_message)(
+    await _unwrap(draft_gmail_message)(
         service=mock_service,
         user_google_email="user@example.com",
         to="dave@example.com",
@@ -1892,150 +1902,13 @@ async def test_send_gmail_message_reply_all_moves_sender_to_cc_when_to_is_explic
         include_signature=False,
     )
 
-    send_kwargs = (
-        mock_service.users.return_value.messages.return_value.send.call_args.kwargs
+    create_kwargs = (
+        mock_service.users.return_value.drafts.return_value.create.call_args.kwargs
     )
-    parsed = _parse_raw_message(send_kwargs["body"]["raw"])
+    parsed = _parse_raw_message(create_kwargs["body"]["message"]["raw"])
     assert parsed["To"] == "dave@example.com"
     # Redirecting To must not drop Alice from the reply-all entirely.
     assert parsed["Cc"] == "alice@example.com, bob@example.com, carol@example.com"
-
-
-@pytest.mark.asyncio
-async def test_send_gmail_message_reply_all_never_addresses_the_account_itself():
-    mock_service = _mock_gmail_service()
-    mock_service.users().messages().send().execute.return_value = {"id": "sent_reply"}
-    mock_service.users().threads().get().execute.return_value = {
-        "messages": [
-            _thread_message(
-                "<msg1@example.com>",
-                from_value="user@example.com",
-                to_value="alice@example.com",
-                cc_value="bob@example.com",
-            )
-        ]
-    }
-
-    mock_service.users.return_value.messages.return_value.send.reset_mock()
-
-    # The message being replied to was sent by the account, so there is no
-    # sender to reply to; deriving one would address the account itself.
-    with pytest.raises(UserInputError, match="Could not derive a recipient"):
-        await _unwrap(send_gmail_message)(
-            service=mock_service,
-            user_google_email="user@example.com",
-            subject="Re: Meeting tomorrow",
-            body="One more thing.",
-            thread_id="thread123",
-            reply_all=True,
-            include_signature=False,
-        )
-
-    mock_service.users.return_value.messages.return_value.send.assert_not_called()
-
-
-@pytest.mark.asyncio
-async def test_send_gmail_message_reply_all_excludes_the_send_as_alias_from_to():
-    mock_service = _mock_gmail_service()
-    mock_service.users().messages().send().execute.return_value = {"id": "sent_reply"}
-    mock_service.users().threads().get().execute.return_value = {
-        "messages": [
-            _thread_message(
-                "<msg1@example.com>",
-                from_value="Alias <alias@example.com>",
-                to_value="alice@example.com",
-                cc_value="bob@example.com",
-            )
-        ]
-    }
-
-    mock_service.users.return_value.messages.return_value.send.reset_mock()
-
-    with pytest.raises(UserInputError, match="Could not derive a recipient"):
-        await _unwrap(send_gmail_message)(
-            service=mock_service,
-            user_google_email="user@example.com",
-            from_email="alias@example.com",
-            subject="Re: Meeting tomorrow",
-            body="One more thing.",
-            thread_id="thread123",
-            reply_all=True,
-            include_signature=False,
-        )
-
-    mock_service.users.return_value.messages.return_value.send.assert_not_called()
-
-
-@pytest.mark.asyncio
-async def test_send_gmail_message_reply_all_stops_without_reply_context():
-    mock_service = _mock_gmail_service()
-    mock_service.users().threads().get().execute.return_value = {"messages": []}
-
-    # An explicit 'to' must not let the send go through with only the caller's
-    # recipients, silently dropping everyone reply-all would add.
-    with pytest.raises(UserInputError, match="reply-all recipients cannot be derived"):
-        await _unwrap(send_gmail_message)(
-            service=mock_service,
-            user_google_email="user@example.com",
-            to="alice@example.com",
-            subject="Re: Meeting tomorrow",
-            body="Thanks all.",
-            thread_id="thread123",
-            reply_all=True,
-        )
-
-    mock_service.users.return_value.messages.return_value.send.assert_not_called()
-
-
-@pytest.mark.asyncio
-async def test_send_gmail_message_reply_all_requires_a_thread_id():
-    mock_service = _mock_gmail_service()
-
-    with pytest.raises(UserInputError, match="'reply_all' requires a thread_id"):
-        await _unwrap(send_gmail_message)(
-            service=mock_service,
-            user_google_email="user@example.com",
-            to="recipient@example.com",
-            subject="Hello",
-            body="Hi there!",
-            reply_all=True,
-            include_signature=False,
-        )
-
-    mock_service.users.return_value.messages.return_value.send.assert_not_called()
-    # Validation runs before the thread fetch, so no API call is made at all.
-    mock_service.users.return_value.threads.return_value.get.assert_not_called()
-
-
-@pytest.mark.asyncio
-async def test_send_gmail_message_requires_to_without_reply_all():
-    mock_service = _mock_gmail_service()
-
-    with pytest.raises(UserInputError, match="'to' is required"):
-        await _unwrap(send_gmail_message)(
-            service=mock_service,
-            user_google_email="user@example.com",
-            subject="Hello",
-            body="Hi there!",
-        )
-
-
-@pytest.mark.asyncio
-async def test_send_gmail_message_requires_to_when_forwarding():
-    mock_service = _mock_gmail_service()
-
-    # 'to' is optional on the signature only so reply_all can derive it; a
-    # forward has no thread to derive from and must still be rejected here
-    # rather than by Gmail's API.
-    with pytest.raises(UserInputError, match="'to' is required when forwarding"):
-        await _unwrap(send_gmail_message)(
-            service=mock_service,
-            user_google_email="user@example.com",
-            body="FYI - see below.",
-            forward_message_id="abc123",
-        )
-
-    mock_service.users.return_value.messages.return_value.get.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -2212,6 +2085,7 @@ async def test_forward_uses_send_as_display_name(tool, from_name, expected_from)
         user_google_email="user@example.com",
         to="recipient@example.com",
         forward_message_id="original",
+        **_shown(tool, subject="Fwd: Meeting tomorrow"),
         from_name=from_name,
     )
 
@@ -2237,6 +2111,8 @@ async def test_send_forward_without_signature_keeps_send_as_name():
         user_google_email="user@example.com",
         to="recipient@example.com",
         forward_message_id="original",
+        subject="Fwd: Meeting tomorrow",
+        original_subject="Meeting tomorrow",
         include_signature=False,
     )
 
@@ -2274,6 +2150,11 @@ async def test_forward_includes_caller_attachments(tool, include_original, monke
         user_google_email="user@example.com",
         to="recipient@example.com",
         forward_message_id="original",
+        **_shown(
+            tool,
+            subject="Fwd: Meeting tomorrow",
+            original_attachments=["original.txt"],
+        ),
         include_forwarded_attachments=include_original,
         attachments=[
             {"url": "https://example.com/extra.txt"},
@@ -2327,6 +2208,7 @@ async def test_forward_attachment_failure_prevents_write(tool, failure, monkeypa
             user_google_email="user@example.com",
             to="recipient@example.com",
             forward_message_id="original",
+            **_shown(tool, subject="Fwd: Meeting tomorrow"),
             attachments=[
                 {"filename": "good.txt", "content": base64.b64encode(b"good").decode()},
                 invalid,
@@ -2614,6 +2496,7 @@ async def test_reply_quotes_original_when_requested(tool: _ReplyTool) -> None:
         thread_id="thread123",
         include_signature=False,
         quote_original=True,
+        **_shown(tool),
     )
 
     html_body = _reply_quote_html(service, tool)
@@ -2697,7 +2580,7 @@ async def test_reply_reports_dropped_quote(
 ) -> None:
     service = _reply_quote_service(thread)
 
-    result = await _unwrap(tool)(
+    call = _unwrap(tool)(
         service=service,
         user_google_email="user@example.com",
         to="ada@example.com",
@@ -2706,7 +2589,14 @@ async def test_reply_reports_dropped_quote(
         thread_id="thread123",
         include_signature=False,
         quote_original=True,
+        **_shown(tool),
     )
+    if tool is send_gmail_message and isinstance(thread, Exception):
+        # The quote the user approved cannot be checked, so nothing is sent.
+        with pytest.raises(UserInputError, match="message to quote could not"):
+            await call
+        return
+    result = await call
 
     assert "gmail_quote" not in _reply_quote_html(service, tool)
     assert result.endswith(
@@ -2745,6 +2635,7 @@ async def test_reply_reports_unfetchable_parent_body(tool: _ReplyTool) -> None:
         thread_id="thread123",
         include_signature=False,
         quote_original=True,
+        **_shown(tool),
     )
 
     assert "gmail_quote" not in _reply_quote_html(service, tool)
@@ -2778,6 +2669,7 @@ async def test_reply_quotes_parent_when_only_one_body_part_is_unfetchable(
         thread_id="thread123",
         include_signature=False,
         quote_original=True,
+        **_shown(tool),
     )
 
     assert "<div>Original line</div>" in _reply_quote_html(service, tool)
@@ -2822,7 +2714,7 @@ async def test_reply_with_attachment_quotes_or_reports(
     attachment_path.write_text("hello attachment", encoding="utf-8")
     service = _reply_quote_service(thread)
 
-    result = await _unwrap(tool)(
+    call = _unwrap(tool)(
         service=service,
         user_google_email="user@example.com",
         to="ada@example.com",
@@ -2831,9 +2723,16 @@ async def test_reply_with_attachment_quotes_or_reports(
         thread_id="thread123",
         include_signature=False,
         quote_original=True,
+        **_shown(tool),
         body_format="html",
         attachments=[{"path": str(attachment_path)}],
     )
+    if tool is send_gmail_message and isinstance(thread, Exception):
+        # The quote the user approved cannot be checked, so nothing is sent.
+        with pytest.raises(UserInputError, match="message to quote could not"):
+            await call
+        return
+    result = await call
 
     assert ("Original line" in _reply_quote_html(service, tool)) is quoted
     assert result.endswith(f"with 1 attachment(s)! {_RESULT_ID[tool]}{note}")
@@ -2974,6 +2873,8 @@ async def test_send_forward_unreadable_send_as_leaves_from_bare(include_signatur
         user_google_email="user@example.com",
         to="recipient@example.com",
         forward_message_id="original",
+        subject="Fwd: Meeting tomorrow",
+        original_subject="Meeting tomorrow",
         include_signature=include_signature,
     )
 

@@ -86,8 +86,7 @@ For server options, transport, auth modes, tool filtering, and deployment: [refe
 | Read multiple emails | `get_gmail_messages_content_batch` |
 | Read a thread | `get_gmail_thread_content` |
 | Read multiple threads | `get_gmail_threads_content_batch` |
-| Send email (new or reply) | `send_gmail_message` |
-| Send a reviewed draft as-is | `send_gmail_message` (`draft_id`) |
+| Send email (new, reply or forward; the user approves each call) | `send_gmail_message` |
 | Create draft | `draft_gmail_message` |
 | Revise or list drafts | `draft_gmail_message` (`action`) |
 | Delete a draft (the user approves each call) | `delete_gmail_draft` |
