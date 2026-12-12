@@ -25,7 +25,7 @@ from email.errors import (
     StartBoundaryNotFoundDefect,
 )
 from email.header import Header
-from email.message import Message
+from email.message import EmailMessage, Message
 from email.parser import BytesParser
 from email.policy import SMTP
 from email.policy import default as default_email_policy
@@ -2206,6 +2206,30 @@ def _draft_not_found(draft_id: str) -> UserInputError:
     )
 
 
+def draft_reference(draft_id: str, draft: Mapping[str, Any]) -> str:
+    """Name a draft just written, with the version a later change has to name."""
+    message_id = (draft.get("message") or {}).get("id")
+    reference = f"Draft ID: {draft_id}"
+    return f"{reference}, Message ID: {message_id}" if message_id else reference
+
+
+def ensure_draft_unchanged(
+    draft_id: str, current_message_id: Optional[str], expected_message_id: str
+) -> None:
+    """Refuse to touch a draft that was saved again since the caller read it.
+
+    Gmail gives a draft a new message ID on every save, so an edit the user made
+    in Gmail in the meantime shows up as a different ID.
+    """
+    if not current_message_id or current_message_id != expected_message_id:
+        raise UserInputError(
+            f"Draft '{draft_id}' was saved again since you read it: its Message ID "
+            f"is now '{current_message_id}', not '{expected_message_id}'. Nothing was "
+            "done. Read that version with get_gmail_message_content first, then retry "
+            "with its Message ID."
+        )
+
+
 async def _execute_draft_request(request, draft_id: str) -> Dict[str, Any]:
     """Execute a drafts.* request, turning a 404 into recovery guidance."""
     try:
@@ -2249,6 +2273,7 @@ async def _fetch_draft_metadata(service, draft_id: str) -> Dict[str, Any]:
                 "Bcc",
                 "Subject",
                 "From",
+                "Reply-To",
                 "Importance",
             ],
         ).items()
@@ -2264,6 +2289,7 @@ async def _fetch_draft_metadata(service, draft_id: str) -> Dict[str, Any]:
         "bcc": headers.get("Bcc"),
         "subject": headers.get("Subject"),
         "from": headers.get("From"),
+        "reply_to": headers.get("Reply-To"),
         "priority": importance if importance in ("high", "low") else "normal",
         "message_id": message.get("id"),
         "payload": payload,
@@ -2334,21 +2360,103 @@ async def _fetch_draft_raw(service, draft_id: str) -> tuple[bytes, Dict[str, Any
     return base64.urlsafe_b64decode(raw), message
 
 
-def _patch_draft_addressing(
-    raw_bytes: bytes,
-    *,
-    to: Optional[str],
-    cc: Optional[str],
-    bcc: Optional[str],
-    subject: Optional[str],
-) -> tuple[bytes, bool]:
-    """Rewrite To/Cc/Bcc/Subject on a stored message, leaving the rest intact.
+def draft_needs_stored_parts(payload: Mapping[str, Any]) -> bool:
+    """True when a draft holds a part that cannot be downloaded and re-attached.
 
-    Per header, None leaves it untouched, "" deletes it and a value replaces
-    it. Part payloads are never re-encoded, so the body and attachments
-    survive. Returns the new bytes and whether the message carries reply
-    headers, which decides if threadId may be restated.
+    That works for named files. An inline image without a file name has no
+    attachment entry, and an attached email has to stay unencoded (RFC 2046), so
+    those drafts get their parts copied by :func:`copy_stored_fields`.
     """
+    pending = [payload]
+    while pending:
+        part = pending.pop()
+        mime_type = (part.get("mimeType") or "").lower()
+        if mime_type == "message/rfc822":
+            return True
+        if part.get("parts"):
+            pending.extend(part["parts"])
+            continue
+        body = part.get("body") or {}
+        disposition = _extract_headers(part, ["Content-Disposition"]).get(
+            "Content-Disposition", ""
+        )
+        is_body_text = (
+            mime_type in ("text/plain", "text/html")
+            and not part.get("filename")
+            and not disposition.lower().startswith("attachment")
+        )
+        downloadable = part.get("filename") and body.get("attachmentId")
+        if (
+            (body.get("attachmentId") or body.get("data"))
+            and not is_body_text
+            and not downloadable
+        ):
+            return True
+    return False
+
+
+def _leaf_parts(message: EmailMessage) -> Iterable[EmailMessage]:
+    """Yield the non-multipart parts, keeping an attached email whole."""
+    if message.get_content_maintype() == "multipart":
+        for part in message.iter_parts():
+            yield from _leaf_parts(part)
+    else:
+        yield message
+
+
+def _is_body_text(part: EmailMessage) -> bool:
+    return (
+        part.get_content_type() in ("text/plain", "text/html")
+        and part.get_content_disposition() != "attachment"
+        and not part.get_filename()
+    )
+
+
+def copy_stored_fields(
+    raw_message: str, *, reply_to: Optional[str], source: Optional[bytes]
+) -> str:
+    """Put back what rebuilding a draft around a new body leaves out.
+
+    ``source`` is the stored draft's MIME source when its attachments and inline
+    images are to be copied verbatim, else None.
+    """
+    if not reply_to and source is None:
+        return raw_message
+    message = message_from_bytes(
+        base64.urlsafe_b64decode(raw_message), policy=_PATCH_POLICY
+    )
+    if reply_to:
+        message["Reply-To"] = reply_to
+
+    stored = []
+    if source is not None:
+        stored = [
+            part
+            for part in _leaf_parts(_parse_stored_draft(source))
+            if not _is_body_text(part)
+        ]
+    inline = [
+        part
+        for part in stored
+        if part["Content-ID"]
+        and part.get_content_disposition() != "attachment"
+        and part.get_content_maintype() != "message"
+    ]
+    if inline:
+        html_part = message.get_body(preferencelist=("html",))
+        html_part.make_related()
+        for part in inline:
+            html_part.attach(part)
+    attached = [part for part in stored if part not in inline]
+    if attached:
+        message.make_mixed()
+        for part in attached:
+            message.attach(part)
+    return base64.urlsafe_b64encode(message.as_bytes()).decode("ascii")
+
+
+def _parse_stored_draft(raw_bytes: bytes) -> EmailMessage:
+    """Parse a stored draft, refusing one that could not be written back intact."""
     try:
         message = message_from_bytes(raw_bytes, policy=_PATCH_POLICY)
     except Exception as exc:
@@ -2377,6 +2485,25 @@ def _patch_draft_addressing(
             "move, drop or garble content. Nothing was written. Re-send the body "
             "along with the addressing to rebuild the draft instead."
         )
+    return message
+
+
+def _patch_draft_addressing(
+    raw_bytes: bytes,
+    *,
+    to: Optional[str],
+    cc: Optional[str],
+    bcc: Optional[str],
+    subject: Optional[str],
+) -> tuple[bytes, bool]:
+    """Rewrite To/Cc/Bcc/Subject on a stored message, leaving the rest intact.
+
+    Per header, None leaves it untouched, "" deletes it and a value replaces
+    it. Part payloads are never re-encoded, so the body and attachments
+    survive. Returns the new bytes and whether the message carries reply
+    headers, which decides if threadId may be restated.
+    """
+    message = _parse_stored_draft(raw_bytes)
 
     # `del` removes every occurrence and is a no-op for an absent header.
     for transport_header in _TRANSPORT_ADDED_HEADERS:
@@ -2405,6 +2532,7 @@ async def _update_draft_addressing(
     service,
     draft_id: str,
     *,
+    expected_message_id: str,
     to: Optional[str],
     cc: Optional[str],
     bcc: Optional[str],
@@ -2412,6 +2540,7 @@ async def _update_draft_addressing(
 ) -> Dict[str, Any]:
     """Patch a draft's addressing in place, keeping its body and attachments."""
     raw_bytes, stored_message = await _fetch_draft_raw(service, draft_id)
+    ensure_draft_unchanged(draft_id, stored_message.get("id"), expected_message_id)
     patched_bytes, is_threaded = _patch_draft_addressing(
         raw_bytes, to=to, cc=cc, bcc=bcc, subject=subject
     )

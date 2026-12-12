@@ -134,6 +134,7 @@ Create, update, delete, or list drafts. Creating has the same capabilities as se
 |-----------|------|----------|---------|-------|
 | action | string | no | "create" | "create", "update", "delete", or "list" |
 | draft_id | string | for update/delete | | Stable across updates; find it with action="list" |
+| expected_message_id | string | for update | | Message ID of the draft version you read or wrote, returned by list, create and update. Changes on every save, so an update based on an older version is refused |
 | clear_fields | array | no | | update only: any of "to", "cc", "bcc", "subject", "attachments" to empty |
 | page_size | integer | no | 25 | list only, max 100 |
 | page_token | string | no | | list only |
@@ -281,7 +282,7 @@ Create, delete, update, or apply a filter. Update recreates the filter (Gmail ha
 ### Drafts vs Send
 - Use `draft_gmail_message` when you want the user to review before sending. It supports `include_signature` (auto-appends Gmail signature) and `quote_original` (includes quoted reply text).
 - Use `send_gmail_message` for immediate delivery, or `send_gmail_message(draft_id=...)` to send a reviewed draft exactly as it stands.
-- To revise a draft, use `draft_gmail_message(action="update", draft_id=...)` instead of creating a second draft.
+- To revise a draft, use `draft_gmail_message(action="update", draft_id=..., expected_message_id=...)` instead of creating a second draft. If it is refused because the draft was saved again, read the new version with `get_gmail_message_content` first: the user may have edited it in Gmail.
 - To forward, pass `forward_message_id` to either tool; the original subject, quoted body and (by default) attachments are carried over, and `body` becomes an optional note.
 
 ### Attachments

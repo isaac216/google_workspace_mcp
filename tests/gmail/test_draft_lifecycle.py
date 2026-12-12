@@ -34,6 +34,7 @@ from gmail.gmail_tools import (  # noqa: E402
     _extract_attachments,
     draft_gmail_message,
 )
+from tests.gmail.fake_mailbox import fake_gmail  # noqa: E402
 
 
 def _unwrap(tool):
@@ -109,6 +110,10 @@ _THREADED_DRAFT_HEADERS = [
 async def _call(service, **kwargs):
     kwargs.setdefault("user_google_email", "user@example.com")
     kwargs.setdefault("include_signature", False)
+    if kwargs.get("action") == "update":
+        # The version every stored draft here has; test_draft_version_check.py
+        # covers what happens when it is missing or stale.
+        kwargs.setdefault("expected_message_id", "m-1")
     return await _unwrap(draft_gmail_message)(service=service, **kwargs)
 
 
@@ -305,7 +310,10 @@ class TestUpdate:
         # (the fixture itself calls .get() bare to install a return value, so
         # filter to the real, argument-bearing invocation)
         real_gets = [c for c in service.users().drafts().get.call_args_list if c.kwargs]
-        assert real_gets == [call(userId="me", id="r-1", format="full")]
+        assert real_gets == [
+            call(userId="me", id="r-1", format="full"),
+            call(userId="me", id="r-1", format="minimal"),
+        ]
 
     @pytest.mark.asyncio
     async def test_update_of_unthreaded_draft_stays_unthreaded(self):
@@ -937,7 +945,10 @@ class TestAddressingOnlyUpdatePatchesInPlace:
 
         # Full read, not raw: the rebuild path's inheritance.
         real_gets = [c for c in service.users().drafts().get.call_args_list if c.kwargs]
-        assert real_gets == [call(userId="me", id="r-1", format="full")]
+        assert real_gets == [
+            call(userId="me", id="r-1", format="full"),
+            call(userId="me", id="r-1", format="minimal"),
+        ]
         raw = _decoded_raw(service.users().drafts().update.call_args.kwargs["body"])
         assert "Rewritten." in raw
         assert "Cc: new@example.com" in raw
@@ -2225,47 +2236,18 @@ class TestRebuildEdgeCases:
 
     @pytest.mark.asyncio
     async def test_files_inside_an_attached_message_are_not_carried_twice(self):
-        service = _mock_service()
-        service.users().drafts().get().execute.return_value = {
-            "id": "r-1",
-            "message": {
-                "id": "m-1",
-                "threadId": "t-1",
-                "payload": {
-                    "headers": [],
-                    "mimeType": "multipart/mixed",
-                    "parts": [
-                        {"mimeType": "text/plain", "body": {"data": ""}},
-                        {
-                            "mimeType": "message/rfc822",
-                            "filename": "fwd.eml",
-                            "body": {"attachmentId": "att-eml", "size": 10},
-                            "parts": [
-                                {
-                                    "mimeType": "application/pdf",
-                                    "filename": "inner.pdf",
-                                    "body": {"attachmentId": "att-inner", "size": 10},
-                                }
-                            ],
-                        },
-                    ],
-                },
-            },
-        }
-        service.users().messages().attachments().get().execute.return_value = {
-            "data": base64.urlsafe_b64encode(b"0123456789").decode(),
-            "size": 10,
-        }
-        service.users().messages().attachments().get.reset_mock()
-        service.users().drafts().update().execute.return_value = {
-            "id": "r-1",
-            "message": {"id": "m-2"},
-        }
+        inner = EmailMessage(policy=SMTP)
+        inner.set_content("inner")
+        inner.add_attachment(b"0123456789", "application", "pdf", filename="inner.pdf")
+        draft = EmailMessage(policy=SMTP)
+        draft.set_content("old wording")
+        draft.add_attachment(inner, filename="fwd.eml")
+        service = fake_gmail(draft=draft, draft_message_id="m-1")
 
         await _call(service, action="update", draft_id="r-1", body="New wording.")
 
-        fetched = [
-            c.kwargs.get("id")
-            for c in service.users().messages().attachments().get.call_args_list
-        ]
-        assert "att-inner" not in fetched
+        service.users().messages().attachments().get.assert_not_called()
+        written = _sent_message_bytes(service)
+        assert b"New wording." in written and b"old wording" not in written
+        assert written.count(b"fwd.eml") == 1
+        assert written.count(b'filename="inner.pdf"') == 1

@@ -84,6 +84,7 @@ from gmail.gmail_helpers import (
     _execute_draft_request,
     _extract_headers,
     _fetch_draft_metadata,
+    _fetch_draft_raw,
     _fetch_with_retry,
     _format_id_list,
     _generate_gmail_web_url,
@@ -107,7 +108,11 @@ from gmail.gmail_helpers import (
     _wrap_signature_html,
     apply_gmail_filter_to_existing,
     build_label_color,
+    copy_stored_fields,
     decode_part_body,
+    draft_needs_stored_parts,
+    draft_reference,
+    ensure_draft_unchanged,
     fetch_attachment_backed_bodies,
     format_filter_apply_result,
     format_html_links,
@@ -3374,8 +3379,8 @@ async def _forward_gmail_message_impl(
             .execute,
             num_retries=GOOGLE_API_WRITE_RETRIES,
         )
-        draft_id = created_draft.get("id")
-        return f"Forward draft created{attachment_info}! Draft ID: {draft_id}"
+        reference = draft_reference(created_draft.get("id"), created_draft)
+        return f"Forward draft created{attachment_info}! {reference}"
 
     # Send the message
     sent_message = await send_message_once(
@@ -3564,6 +3569,12 @@ async def draft_gmail_message(
         Optional[str],
         Field(description="Draft to update or delete."),
     ] = None,
+    expected_message_id: Annotated[
+        Optional[str],
+        Field(
+            description="Required for action='update': Message ID of the draft version you read or wrote, as returned by 'list', 'create' and 'update'. If the draft was saved again since, for example by the user in Gmail, nothing is changed.",
+        ),
+    ] = None,
     page_size: Annotated[
         int,
         Field(
@@ -3661,6 +3672,8 @@ async def draft_gmail_message(
             'normal', or the draft's own priority on action='update'.
         action (str): 'create' (default), 'update', 'delete' or 'list'.
         draft_id (Optional[str]): Draft to update or delete.
+        expected_message_id (Optional[str]): action='update' only, and required there.
+            Message ID of the draft version the change is based on.
         page_size (int): Drafts per page for action='list', 1 to 100.
         page_token (Optional[str]): Cursor from a previous action='list' page.
         query (Optional[str]): action='list' only. Gmail search query.
@@ -3725,13 +3738,28 @@ async def draft_gmail_message(
         )
 
         # Replace a draft's body, keeping its recipients and attachments
-        draft_gmail_message(action="update", draft_id="r-123", body="Updated wording.")
+        draft_gmail_message(
+            action="update",
+            draft_id="r-123",
+            expected_message_id="18c2f3a4b5d6e7f8",
+            body="Updated wording."
+        )
 
         # Add a Cc, leaving the body and attachments as stored
-        draft_gmail_message(action="update", draft_id="r-123", cc="manager@example.com")
+        draft_gmail_message(
+            action="update",
+            draft_id="r-123",
+            expected_message_id="18c2f3a4b5d6e7f8",
+            cc="manager@example.com"
+        )
 
         # Remove the Cc
-        draft_gmail_message(action="update", draft_id="r-123", clear_fields=["cc"])
+        draft_gmail_message(
+            action="update",
+            draft_id="r-123",
+            expected_message_id="18c2f3a4b5d6e7f8",
+            clear_fields=["cc"]
+        )
 
         # List drafts with their IDs
         draft_gmail_message(action="list")
@@ -3859,6 +3887,12 @@ async def draft_gmail_message(
         return f"Draft {draft_id} permanently deleted; it does not go to Trash."
 
     is_update = action == "update"
+    if is_update and not (expected_message_id or "").strip():
+        raise UserInputError(
+            "action='update' requires 'expected_message_id': the Message ID of the "
+            "draft version you read, from action='list' or the last create or update "
+            "result. Read that version first; nothing was written."
+        )
     if is_update and (forward_message_id or reply_all):
         raise UserInputError(
             "action='update' cannot be combined with forward_message_id or reply_all."
@@ -3888,12 +3922,18 @@ async def draft_gmail_message(
         # None means untouched; "" is a clear and still counts as a change.
         if all(value is None for value in (to, cc, bcc, subject)):
             raise UserInputError("action='update' was given nothing to change.")
-        await _update_draft_addressing(
-            service, draft_id, to=to, cc=cc, bcc=bcc, subject=subject
+        updated_draft = await _update_draft_addressing(
+            service,
+            draft_id,
+            expected_message_id=expected_message_id,
+            to=to,
+            cc=cc,
+            bcc=bcc,
+            subject=subject,
         )
         return (
-            f"Draft updated (addressing only)! Draft ID: {draft_id}"
-            + _STALE_GMAIL_TAB_WARNING
+            "Draft updated (addressing only)! "
+            f"{draft_reference(draft_id, updated_draft)}.{_STALE_GMAIL_TAB_WARNING}"
         )
 
     if forward_message_id:
@@ -3946,10 +3986,13 @@ async def draft_gmail_message(
         )
 
     carried_attachments: List[Dict[str, Any]] = []
+    stored_source: Optional[bytes] = None
+    stored_reply_to: Optional[str] = None
     if is_update:
         # drafts.update replaces the whole message, so carry forward whatever
         # the caller did not re-supply.
         meta = await _fetch_draft_metadata(service, draft_id)
+        ensure_draft_unchanged(draft_id, meta["message_id"], expected_message_id)
         if not thread_id:
             thread_id = meta["thread_id"]
             in_reply_to = in_reply_to or meta["in_reply_to"]
@@ -3968,7 +4011,10 @@ async def draft_gmail_message(
             from_email = stored_email or None
             from_name = from_name or stored_name or None
         priority = priority or meta["priority"]
-        if attachments is None:
+        stored_reply_to = meta["reply_to"]
+        if attachments is None and draft_needs_stored_parts(meta["payload"]):
+            stored_source, _ = await _fetch_draft_raw(service, draft_id)
+        elif attachments is None:
             carried_attachments = await _download_message_attachments(
                 service,
                 meta["message_id"],
@@ -4116,6 +4162,10 @@ async def draft_gmail_message(
     # RFC-compliant In-Reply-To/References headers to add a draft to a thread.
     # If we could not derive the headers, fall back to an unthreaded draft
     # instead of sending an invalid thread request.
+    if is_update:
+        raw_message = copy_stored_fields(
+            raw_message, reply_to=stored_reply_to, source=stored_source
+        )
     draft_body = {"message": {"raw": raw_message}}
     if thread_id and in_reply_to and references:
         draft_body["message"]["threadId"] = thread_id
@@ -4124,12 +4174,21 @@ async def draft_gmail_message(
         attached_count, requested_attachment_count
     )
     if is_update:
-        await _execute_draft_request(
+        # Building the message can take a while, so look again right before writing.
+        latest = await _execute_draft_request(
+            service.users().drafts().get(userId="me", id=draft_id, format="minimal"),
+            draft_id,
+        )
+        ensure_draft_unchanged(
+            draft_id, (latest.get("message") or {}).get("id"), expected_message_id
+        )
+        updated_draft = await _execute_draft_request(
             service.users().drafts().update(userId="me", id=draft_id, body=draft_body),
             draft_id,
         )
         return (
-            f"Draft updated{attachment_info}! Draft ID: {draft_id}{quote_note}"
+            f"Draft updated{attachment_info}! "
+            f"{draft_reference(draft_id, updated_draft)}.{quote_note}"
             + _STALE_GMAIL_TAB_WARNING
         )
 
@@ -4138,8 +4197,8 @@ async def draft_gmail_message(
         service.users().drafts().create(userId="me", body=draft_body).execute,
         num_retries=GOOGLE_API_WRITE_RETRIES,
     )
-    draft_id = created_draft.get("id")
-    return f"Draft created{attachment_info}! Draft ID: {draft_id}{quote_note}"
+    reference = draft_reference(created_draft.get("id"), created_draft)
+    return f"Draft created{attachment_info}! {reference}{quote_note}"
 
 
 def _format_thread_content(
