@@ -17,8 +17,9 @@ import sys
 from collections import Counter, OrderedDict
 from datetime import datetime, timezone
 from email.header import Header
-from email.message import Message
+from email.message import EmailMessage, Message
 from email.parser import BytesParser
+from email.policy import SMTP as smtp_email_policy
 from email.policy import default as default_email_policy
 from email.utils import getaddresses, parseaddr, parsedate_to_datetime
 from html.parser import HTMLParser
@@ -2013,3 +2014,163 @@ def format_filter_apply_result(result: Mapping[str, Any], dry_run: bool) -> str:
             "Stopped at max_messages; raise it to process the remaining matches."
         )
     return "\n".join(lines)
+
+
+def _leaf_parts(message: EmailMessage) -> Iterable[EmailMessage]:
+    """Yield the non-multipart parts, keeping an attached message/rfc822 whole."""
+    if message.get_content_maintype() == "multipart":
+        for part in message.iter_parts():
+            yield from _leaf_parts(part)
+    else:
+        yield message
+
+
+def _is_body_text(part: EmailMessage) -> bool:
+    return (
+        part.get_content_type() in {"text/plain", "text/html"}
+        and part.get_content_disposition() != "attachment"
+        and not part.get_filename()
+    )
+
+
+def rebuild_draft_mime(
+    existing: bytes,
+    *,
+    subject: Optional[str] = None,
+    to: Optional[str] = None,
+    cc: Optional[str] = None,
+    bcc: Optional[str] = None,
+    plain_body: Optional[str] = None,
+    html_body: Optional[str] = None,
+) -> bytes:
+    """Apply edits to a draft's MIME source and return the new source.
+
+    drafts.update replaces the whole message, so everything the caller did not
+    ask to change has to be carried over: headers (including the ones that keep
+    a reply in its thread), attachments and inline images. ``None`` keeps a
+    field; an empty string clears a recipient field. Passing ``plain_body`` and
+    ``html_body`` together replaces the entire body text.
+    """
+    message = BytesParser(policy=smtp_email_policy).parsebytes(existing)
+
+    if plain_body is not None and html_body is not None:
+        kept = [p for p in _leaf_parts(message) if not _is_body_text(p)]
+        rebuilt = EmailMessage(policy=smtp_email_policy)
+        for name, value in message.items():
+            if name.lower() != "mime-version" and not name.lower().startswith(
+                "content-"
+            ):
+                rebuilt[name] = str(value)
+        rebuilt.set_content(plain_body)
+        rebuilt.add_alternative(html_body, subtype="html")
+
+        inline = [
+            p
+            for p in kept
+            if p.get("Content-ID") and p.get_content_disposition() != "attachment"
+        ]
+        if inline:
+            html_part = rebuilt.get_body(preferencelist=("html",))
+            html_part.make_related()
+            for part in inline:
+                html_part.attach(part)
+        attached = [p for p in kept if p not in inline]
+        if attached:
+            rebuilt.make_mixed()
+            for part in attached:
+                rebuilt.attach(part)
+        message = rebuilt
+
+    for name, value in (("Subject", subject), ("To", to), ("Cc", cc), ("Bcc", bcc)):
+        if value is None:
+            continue
+        del message[name]
+        if value.strip():
+            message[name] = value
+
+    return message.as_bytes(policy=smtp_email_policy)
+
+
+async def fetch_draft_mime(service, draft_id: str) -> tuple[Dict[str, Any], bytes]:
+    """Return a draft's Gmail message resource and its decoded MIME source."""
+    draft = await asyncio.to_thread(
+        service.users().drafts().get(userId="me", id=draft_id, format="raw").execute
+    )
+    message = draft.get("message", {})
+    raw = message.get("raw", "")
+    return message, base64.urlsafe_b64decode(raw + "=" * (-len(raw) % 4))
+
+
+def ensure_draft_unchanged(
+    draft_id: str, current_message_id: Optional[str], expected: Optional[str]
+) -> None:
+    """Refuse to touch a draft someone edited since the caller last read it.
+
+    Gmail gives a draft a new message ID every time it is saved.
+    """
+    if expected and expected != current_message_id:
+        raise UserInputError(
+            f"Draft '{draft_id}' changed since it was read (message ID is now "
+            f"'{current_message_id}', expected '{expected}'), so nothing was done. "
+            "Read it again before retrying."
+        )
+
+
+def describe_draft(existing: bytes) -> str:
+    """Summarize a draft's source: recipients, subject, attachments, body text."""
+    message = BytesParser(policy=default_email_policy).parsebytes(existing)
+    lines = [
+        f"{name}: {message[name]}"
+        for name in ("To", "Cc", "Bcc", "Subject")
+        if message[name]
+    ]
+    names = [p.get_filename() for p in _leaf_parts(message) if p.get_filename()]
+    if names:
+        lines.append(f"Attachments: {', '.join(names)}")
+    body = message.get_body(preferencelist=("plain", "html"))
+    text = ""
+    if body is not None:
+        text = body.get_content()
+        if body.get_content_type() == "text/html":
+            text = html_to_text_preserving_breaks(text)
+    lines.extend(["", text.strip()[:RAW_BODY_TRUNCATE_LIMIT]])
+    return "\n".join(lines)
+
+
+async def fetch_draft_summaries(
+    service, query: Optional[str], page_size: int, page_token: Optional[str]
+) -> tuple[List[str], Optional[str]]:
+    """List drafts as text blocks, plus the token of the next page."""
+    params: Dict[str, Any] = {"userId": "me", "maxResults": page_size}
+    if query:
+        params["q"] = query
+    if page_token:
+        params["pageToken"] = page_token
+    response = await asyncio.to_thread(service.users().drafts().list(**params).execute)
+
+    blocks = []
+    for item in response.get("drafts", []):
+        draft = await asyncio.to_thread(
+            service.users()
+            .drafts()
+            .get(userId="me", id=item["id"], format="metadata")
+            .execute
+        )
+        message = draft.get("message", {})
+        headers = {
+            h["name"].lower(): h["value"]
+            for h in message.get("payload", {}).get("headers", [])
+        }
+        blocks.append(
+            "\n".join(
+                [
+                    f"Draft ID: {item['id']}",
+                    f"  Message ID: {message.get('id', '')}",
+                    f"  Thread ID: {message.get('threadId', '')}",
+                    f"  To: {headers.get('to', '(none)')}",
+                    f"  Subject: {headers.get('subject', '(no subject)')}",
+                    f"  Snippet: {message.get('snippet', '')}",
+                ]
+            )
+        )
+    return blocks, response.get("nextPageToken")

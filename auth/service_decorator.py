@@ -43,6 +43,7 @@ from auth.scopes import (
     GMAIL_SEND_SCOPE,
     GMAIL_COMPOSE_SCOPE,
     GMAIL_DRAFTS_CREATE_SCOPE,
+    GMAIL_DRAFTS_SCOPE,
     GMAIL_MODIFY_SCOPE,
     GMAIL_LABELS_SCOPE,
     GMAIL_SETTINGS_BASIC_SCOPE,
@@ -331,23 +332,22 @@ def _widen_drive_scope_for_dwd(scopes: List[str], tool_name: str) -> List[str]:
 
 def _widen_gmail_drafts_scope_for_dwd(scopes: List[str], tool_name: str) -> List[str]:
     """
-    Substitute gmail.compose for gmail.drafts.create in service-account mode.
+    Substitute gmail.compose for the gmail.drafts scopes in service-account mode.
 
-    The draft tool declares gmail.drafts.create so OAuth users can grant
-    draft-only access. A domain-wide-delegation token carries exactly the scopes
+    The draft tools declare gmail.drafts.create or gmail.drafts so OAuth users can
+    grant draft-only access. A domain-wide-delegation token carries exactly the scopes
     requested here, and existing Admin console DWD allowlists authorize
     gmail.compose for drafting, so keep requesting that and leave those
     deployments unchanged.
     """
-    if GMAIL_DRAFTS_CREATE_SCOPE not in scopes:
+    narrow = {GMAIL_DRAFTS_CREATE_SCOPE, GMAIL_DRAFTS_SCOPE}
+    if not narrow & set(scopes):
         return scopes
 
-    widened = [
-        GMAIL_COMPOSE_SCOPE if s == GMAIL_DRAFTS_CREATE_SCOPE else s for s in scopes
-    ]
+    widened = [GMAIL_COMPOSE_SCOPE if s in narrow else s for s in scopes]
     logger.debug(
         f"[{tool_name}] Service-account mode: requesting {GMAIL_COMPOSE_SCOPE} in place of "
-        f"{GMAIL_DRAFTS_CREATE_SCOPE} to match existing DWD scope allowlists."
+        f"{sorted(narrow & set(scopes))} to match existing DWD scope allowlists."
     )
     return list(dict.fromkeys(widened))
 
@@ -654,6 +654,7 @@ SCOPE_GROUPS = {
     "gmail_send": GMAIL_SEND_SCOPE,
     "gmail_compose": GMAIL_COMPOSE_SCOPE,
     "gmail_drafts_create": GMAIL_DRAFTS_CREATE_SCOPE,
+    "gmail_drafts": GMAIL_DRAFTS_SCOPE,
     "gmail_modify": GMAIL_MODIFY_SCOPE,
     "gmail_labels": GMAIL_LABELS_SCOPE,
     "gmail_settings_basic": GMAIL_SETTINGS_BASIC_SCOPE,

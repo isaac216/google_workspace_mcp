@@ -62,6 +62,7 @@ from core.server import server
 from auth.scopes import (
     GMAIL_SEND_SCOPE,
     GMAIL_DRAFTS_CREATE_SCOPE,
+    GMAIL_DRAFTS_SCOPE,
     GMAIL_MODIFY_SCOPE,
     GMAIL_LABELS_SCOPE,
     has_required_scopes,
@@ -76,6 +77,7 @@ from gmail.gmail_helpers import (
     _build_web_compose_raw,
     _derive_reply_all_recipients,
     _derive_reply_headers,
+    _derive_web_bodies,
     _fetch_with_retry,
     _format_id_list,
     _get_send_as_identity_and_signature,
@@ -93,7 +95,11 @@ from gmail.gmail_helpers import (
     apply_gmail_filter_to_existing,
     build_label_color,
     decode_part_body,
+    describe_draft,
+    ensure_draft_unchanged,
     fetch_attachment_backed_bodies,
+    fetch_draft_mime,
+    fetch_draft_summaries,
     format_filter_apply_result,
     format_html_links,
     format_thread_label_outcomes,
@@ -101,6 +107,7 @@ from gmail.gmail_helpers import (
     html_to_text_preserving_breaks,
     modify_gmail_thread_labels,
     read_gmail_message_page,
+    rebuild_draft_mime,
     send_message_once,
     update_gmail_filter,
 )
@@ -3729,6 +3736,213 @@ async def draft_gmail_message(
         attached_count, requested_attachment_count
     )
     return f"Draft created{attachment_info}! Draft ID: {draft_id}"
+
+
+@server.tool(
+    title="List Gmail Drafts",
+    annotations=ToolAnnotations(
+        readOnlyHint=True,
+        destructiveHint=False,
+        idempotentHint=True,
+        openWorldHint=True,
+    ),
+)
+@handle_http_errors("list_gmail_drafts", is_read_only=True, service_type="gmail")
+@require_google_service("gmail", "gmail_read")
+async def list_gmail_drafts(
+    service,
+    user_google_email: str,
+    query: Annotated[
+        Optional[str],
+        Field(
+            description="Optional Gmail search query to narrow the drafts, e.g. 'to:alice@example.com subject:invoice'.",
+        ),
+    ] = None,
+    page_size: Annotated[
+        int, Field(description="Drafts per page, 1-50. Defaults to 10.", ge=1, le=50)
+    ] = 10,
+    page_token: Annotated[
+        Optional[str], Field(description="Token of the next page, from a prior call.")
+    ] = None,
+) -> str:
+    """
+    Lists the account's drafts with the Draft ID that update_gmail_draft and
+    delete_gmail_draft need, and the Message ID to read one in full with
+    get_gmail_message_content.
+
+    Returns:
+        str: One block per draft: IDs, recipients, subject and snippet.
+    """
+    logger.info(f"[list_gmail_drafts] Invoked. Email: '{user_google_email}'")
+    blocks, next_token = await fetch_draft_summaries(
+        service, query, page_size, page_token
+    )
+    if not blocks:
+        return "No drafts found."
+    result = f"Found {len(blocks)} drafts:\n\n" + "\n\n".join(blocks)
+    if next_token:
+        result += f"\n\nMore drafts available. Next page_token: {next_token}"
+    return result
+
+
+@server.tool(
+    title="Update Gmail Draft",
+    annotations=ToolAnnotations(
+        readOnlyHint=False,
+        destructiveHint=True,
+        idempotentHint=True,
+        openWorldHint=True,
+    ),
+)
+@handle_http_errors("update_gmail_draft", service_type="gmail")
+@require_google_service("gmail", GMAIL_DRAFTS_SCOPE)
+async def update_gmail_draft(
+    service,
+    user_google_email: str,
+    draft_id: Annotated[
+        str,
+        Field(description="Draft ID, from list_gmail_drafts or draft_gmail_message."),
+    ],
+    expected_message_id: Annotated[
+        Optional[str],
+        Field(
+            description="Message ID of the draft version you read. If the draft was saved again since (for example edited in Gmail), nothing is changed and the call fails. Always pass it when replacing the body.",
+        ),
+    ] = None,
+    subject: Annotated[
+        Optional[str], Field(description="New subject. Omit to keep the current one.")
+    ] = None,
+    body: Annotated[
+        Optional[str],
+        Field(
+            description="New body, replacing the entire current body text, including any signature and quoted message in it. Omit to keep the current one.",
+        ),
+    ] = None,
+    body_format: Annotated[
+        Literal["plain", "html"],
+        Field(description="Format of 'body'. Ignored when 'body' is omitted."),
+    ] = "plain",
+    to: Annotated[
+        Optional[str],
+        Field(description="New recipients. Omit to keep, '' to clear."),
+    ] = None,
+    cc: Annotated[
+        Optional[str], Field(description="New CC. Omit to keep, '' to clear.")
+    ] = None,
+    bcc: Annotated[
+        Optional[str], Field(description="New BCC. Omit to keep, '' to clear.")
+    ] = None,
+    include_signature: Annotated[
+        bool,
+        Field(
+            description="Whether to append the Gmail signature to a new 'body'. Defaults to true.",
+        ),
+    ] = True,
+) -> str:
+    """
+    Edits an existing draft in place. Only the given fields change; the thread it
+    replies to, the sender, attachments and inline images are kept. It does not
+    send the draft.
+
+    Returns:
+        str: Confirmation with the draft's new Message ID.
+    """
+    logger.info(
+        f"[update_gmail_draft] Invoked. Email: '{user_google_email}', Draft ID: '{draft_id}'"
+    )
+    if all(value is None for value in (subject, body, to, cc, bcc)):
+        raise UserInputError(
+            "Nothing to update: pass at least one of subject, body, to, cc, bcc."
+        )
+    _reject_entity_escaped_html_body(body, body_format)
+
+    current, source = await fetch_draft_mime(service, draft_id)
+    ensure_draft_unchanged(draft_id, current.get("id"), expected_message_id)
+
+    plain_body = html_body = None
+    if body is not None:
+        signature_html = ""
+        if include_signature:
+            _, _, signature_html = await _get_send_as_identity_and_signature(
+                service, from_email=None, fallback_email=user_google_email
+            )
+        new_body = html_newlines_to_br(body) if body_format == "html" else body
+        plain_body, html_body = _derive_web_bodies(
+            _append_signature_to_body(new_body, body_format, signature_html),
+            body_format,
+            "auto",
+        )
+
+    updated_source = rebuild_draft_mime(
+        source,
+        subject=subject,
+        to=to,
+        cc=cc,
+        bcc=bcc,
+        plain_body=plain_body,
+        html_body=html_body,
+    )
+    message = {"raw": base64.urlsafe_b64encode(updated_source).decode("ascii")}
+    if current.get("threadId"):
+        message["threadId"] = current["threadId"]
+
+    updated = await asyncio.to_thread(
+        service.users()
+        .drafts()
+        .update(userId="me", id=draft_id, body={"message": message})
+        .execute,
+        num_retries=GOOGLE_API_WRITE_RETRIES,
+    )
+    return (
+        f"Draft updated! Draft ID: {updated.get('id', draft_id)}, "
+        f"new Message ID: {updated.get('message', {}).get('id', '')}"
+    )
+
+
+@server.tool(
+    title="Delete Gmail Draft",
+    annotations=ToolAnnotations(
+        readOnlyHint=False,
+        destructiveHint=True,
+        idempotentHint=False,
+        openWorldHint=True,
+    ),
+)
+@handle_http_errors("delete_gmail_draft", service_type="gmail")
+@require_google_service("gmail", GMAIL_DRAFTS_SCOPE)
+async def delete_gmail_draft(
+    service,
+    user_google_email: str,
+    draft_id: Annotated[
+        str,
+        Field(description="Draft ID, from list_gmail_drafts or draft_gmail_message."),
+    ],
+    expected_message_id: Annotated[
+        str,
+        Field(
+            description="Message ID of the draft version you read, from list_gmail_drafts. If the draft was saved again since, it is not deleted.",
+        ),
+    ],
+) -> str:
+    """
+    Permanently deletes one draft. Gmail does not move it to Trash, so it cannot
+    be restored there; the deleted draft's recipients, subject and text are
+    returned so it can be recreated (attachments are only listed by name).
+    Confirm with the user before deleting a draft you did not create.
+
+    Returns:
+        str: Confirmation, followed by the content of the deleted draft.
+    """
+    logger.info(
+        f"[delete_gmail_draft] Invoked. Email: '{user_google_email}', Draft ID: '{draft_id}'"
+    )
+    current, source = await fetch_draft_mime(service, draft_id)
+    ensure_draft_unchanged(draft_id, current.get("id"), expected_message_id)
+    content = describe_draft(source)
+    await asyncio.to_thread(
+        service.users().drafts().delete(userId="me", id=draft_id).execute
+    )
+    return f"Draft {draft_id} deleted permanently. Its content was:\n\n{content}"
 
 
 def _format_thread_content(

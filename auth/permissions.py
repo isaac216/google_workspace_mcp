@@ -25,6 +25,7 @@ from auth.scopes import (
     GMAIL_MODIFY_SCOPE,
     GMAIL_COMPOSE_SCOPE,
     GMAIL_DRAFTS_CREATE_SCOPE,
+    GMAIL_DRAFTS_SCOPE,
     GMAIL_SEND_SCOPE,
     GMAIL_SETTINGS_BASIC_SCOPE,
     DRIVE_READONLY_SCOPE,
@@ -71,6 +72,7 @@ SERVICE_PERMISSION_LEVELS: Dict[str, List[Tuple[str, List[str]]]] = {
     "gmail": [
         ("readonly", [GMAIL_READONLY_SCOPE]),
         ("create_drafts", [GMAIL_DRAFTS_CREATE_SCOPE]),
+        ("manage_drafts", [GMAIL_DRAFTS_SCOPE]),
         ("organize", [GMAIL_LABELS_SCOPE, GMAIL_MODIFY_SCOPE]),
         ("drafts", [GMAIL_COMPOSE_SCOPE]),
         ("send", [GMAIL_SEND_SCOPE]),
@@ -155,14 +157,18 @@ SERVICE_PERMISSION_LEVELS: Dict[str, List[Tuple[str, List[str]]]] = {
 # covering them, so adding a narrow level does not change what the existing
 # higher levels request from Google.
 _SUPERSEDED_BY: Dict[str, FrozenSet[str]] = {
-    GMAIL_DRAFTS_CREATE_SCOPE: frozenset({GMAIL_COMPOSE_SCOPE, GMAIL_MODIFY_SCOPE}),
+    GMAIL_DRAFTS_CREATE_SCOPE: frozenset(
+        {GMAIL_DRAFTS_SCOPE, GMAIL_COMPOSE_SCOPE, GMAIL_MODIFY_SCOPE}
+    ),
+    GMAIL_DRAFTS_SCOPE: frozenset({GMAIL_COMPOSE_SCOPE, GMAIL_MODIFY_SCOPE}),
 }
 
 # Tool filtering only: a granted broad scope also satisfies a tool that
 # declares the narrow one. gmail.modify is left out on purpose so the
-# "organize" level keeps excluding the draft tool, as before.
+# "organize" level keeps excluding the draft tools, as before.
 _IMPLIED_FOR_TOOL_FILTERING: Dict[str, FrozenSet[str]] = {
-    GMAIL_COMPOSE_SCOPE: frozenset({GMAIL_DRAFTS_CREATE_SCOPE}),
+    GMAIL_COMPOSE_SCOPE: frozenset({GMAIL_DRAFTS_SCOPE, GMAIL_DRAFTS_CREATE_SCOPE}),
+    GMAIL_DRAFTS_SCOPE: frozenset({GMAIL_DRAFTS_CREATE_SCOPE}),
 }
 
 

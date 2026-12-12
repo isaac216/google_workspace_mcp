@@ -4,7 +4,7 @@ MCP tools for Gmail message search, sending, drafting, labels, and filters. All 
 
 ## Contents
 - Search & Read: search_gmail_messages, get_gmail_message_content, get_gmail_messages_content_batch, get_gmail_thread_content, get_gmail_threads_content_batch, get_gmail_attachment_content
-- Send & Draft: send_gmail_message, draft_gmail_message
+- Send & Draft: send_gmail_message, draft_gmail_message, list_gmail_drafts, update_gmail_draft, delete_gmail_draft
 - Label Management: list_gmail_labels, manage_gmail_label, modify_gmail_message_labels, batch_modify_gmail_message_labels
 - Filter Management: list_gmail_filters, manage_gmail_filter
 - Tips
@@ -151,6 +151,41 @@ Create a draft. Same capabilities as send (including forwards and reply_all).
 | quote_original | boolean | no | false | Include original message as quoted reply (requires thread_id) |
 
 Operational Gmail settings errors such as rate limits abort draft creation instead of silently falling back to a potentially unintended sender.
+
+### list_gmail_drafts
+List drafts with the Draft ID the two tools below need, plus the Message ID to read one with `get_gmail_message_content`.
+
+| Parameter | Type | Required | Default | Notes |
+|-----------|------|----------|---------|-------|
+| user_google_email | string | yes | | |
+| query | string | no | | Gmail search query to narrow the drafts |
+| page_size | integer | no | 10 | 1-50 |
+| page_token | string | no | | From a prior call |
+
+### update_gmail_draft
+Edit a draft in place. Only the given fields change; thread, sender, attachments and inline images are kept. Does not send.
+
+| Parameter | Type | Required | Default | Notes |
+|-----------|------|----------|---------|-------|
+| user_google_email | string | yes | | |
+| draft_id | string | yes | | From `list_gmail_drafts` or `draft_gmail_message` |
+| expected_message_id | string | no | | Message ID of the version you read; the call fails if the draft was saved again since. Always pass it when replacing the body |
+| subject | string | no | | Omit to keep |
+| body | string | no | | Replaces the entire body text, including signature and quoted message; omit to keep |
+| body_format | string | no | plain | `plain` or `html` |
+| to | string | no | | Omit to keep, empty string to clear |
+| cc | string | no | | Omit to keep, empty string to clear |
+| bcc | string | no | | Omit to keep, empty string to clear |
+| include_signature | boolean | no | true | Append the Gmail signature to a new `body` |
+
+### delete_gmail_draft
+Permanently delete one draft (not moved to Trash). Returns the deleted draft's recipients, subject and text. Confirm with the user before deleting a draft you did not create.
+
+| Parameter | Type | Required | Default | Notes |
+|-----------|------|----------|---------|-------|
+| user_google_email | string | yes | | |
+| draft_id | string | yes | | From `list_gmail_drafts` or `draft_gmail_message` |
+| expected_message_id | string | yes | | Message ID of the version you read; not deleted if the draft was saved again since |
 
 ---
 
