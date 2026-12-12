@@ -68,6 +68,8 @@ from gmail.gmail_web_mime import (
 logger = logging.getLogger(__name__)
 
 RAW_BODY_TRUNCATE_LIMIT = 20000
+# How many messages one approval may move to Trash or Spam.
+TRASH_MAX_MESSAGES = 50
 MAX_PAGINATED_MESSAGE_BYTES = 64 * 1024 * 1024
 _PAGE_CACHE_BYTES = 64 * 1024 * 1024
 _PAGE_CACHE_ENTRIES = 128
@@ -1931,6 +1933,91 @@ async def modify_gmail_thread_labels(
         else:
             outcomes[thread_id] = f"failed: {type(error).__name__}"
     return outcomes
+
+
+def reject_removal_labels(add_label_ids: Optional[Iterable[str]]) -> None:
+    """Keep the labelling tools, which do not ask the user, from deleting mail."""
+    removal = {"TRASH", "SPAM"} & {
+        label.strip().upper() for label in add_label_ids or []
+    }
+    if removal:
+        raise UserInputError(
+            f"Adding {' or '.join(sorted(removal))} is not allowed here, because the "
+            "user has to approve it. Use trash_gmail_messages instead."
+        )
+
+
+def ensure_subject_matches(label: str, actual: str, shown: str) -> None:
+    """Refuse a deletion whose approval prompt showed another subject.
+
+    The prompt shows the tool's arguments, and an ID means nothing to the person
+    reading one. The subject does, provided it is the real one.
+    """
+    if " ".join(actual.split()) != " ".join(shown.split()):
+        raise UserInputError(
+            f"{label} has the subject '{actual}', not '{shown}', so nothing was "
+            "deleted. Check that it is the one the user means, then retry with its "
+            "exact subject."
+        )
+
+
+async def _fetch_message_subject(service, message_id: str) -> str:
+    """Return a message's subject, or '' when it has none."""
+    message = await asyncio.to_thread(
+        service.users()
+        .messages()
+        .get(userId="me", id=message_id, format="metadata", metadataHeaders=["Subject"])
+        .execute
+    )
+    headers = _extract_headers(message.get("payload") or {}, ["Subject"])
+    return headers.get("Subject", "")
+
+
+async def _move_message(service, message_id: str, destination: str) -> None:
+    """Move one message to Trash or Spam, from where it can be taken out again."""
+    if destination == "trash":
+        request = service.users().messages().trash(userId="me", id=message_id)
+    else:
+        request = (
+            service.users()
+            .messages()
+            .modify(
+                userId="me",
+                id=message_id,
+                body={"addLabelIds": ["SPAM"], "removeLabelIds": ["INBOX"]},
+            )
+        )
+    await asyncio.to_thread(request.execute, num_retries=GOOGLE_API_WRITE_RETRIES)
+
+
+async def move_messages(
+    service, subjects: Mapping[str, str], destination: Literal["trash", "spam"]
+) -> str:
+    """Move the messages whose subjects are given by ID, or none if one differs."""
+    if not 1 <= len(subjects) <= TRASH_MAX_MESSAGES:
+        raise UserInputError(
+            f"Pass between 1 and {TRASH_MAX_MESSAGES} messages, got {len(subjects)}."
+        )
+    for message_id, subject in subjects.items():
+        ensure_subject_matches(
+            f"Message '{message_id}'",
+            await _fetch_message_subject(service, message_id),
+            subject,
+        )
+
+    moved, failed = [], []
+    for message_id, subject in subjects.items():
+        try:
+            await _move_message(service, message_id, destination)
+            moved.append(f"- {subject} ({message_id})")
+        except Exception as error:
+            failed.append(f"- {subject} ({message_id}): {error}")
+    result = f"Moved {len(moved)} message(s) to {destination}:\n" + "\n".join(moved)
+    if failed:
+        raise ToolExecutionError(
+            f"{result}\nNot moved, {len(failed)} message(s):\n" + "\n".join(failed)
+        )
+    return result
 
 
 def _format_id_list(ids: List[str], limit: int = 10) -> str:

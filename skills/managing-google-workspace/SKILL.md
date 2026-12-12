@@ -89,7 +89,9 @@ For server options, transport, auth modes, tool filtering, and deployment: [refe
 | Send email (new or reply) | `send_gmail_message` |
 | Send a reviewed draft as-is | `send_gmail_message` (`draft_id`) |
 | Create draft | `draft_gmail_message` |
-| Revise, delete, or list drafts | `draft_gmail_message` (`action`) |
+| Revise or list drafts | `draft_gmail_message` (`action`) |
+| Delete a draft (the user approves each call) | `delete_gmail_draft` |
+| Move emails to Trash or Spam (the user approves each call) | `trash_gmail_messages` |
 | Download attachment | `get_gmail_attachment_content` |
 | Add/remove labels (one) | `modify_gmail_message_labels` |
 | Add/remove labels (batch) | `batch_modify_gmail_message_labels` |

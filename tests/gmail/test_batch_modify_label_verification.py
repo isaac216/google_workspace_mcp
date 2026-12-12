@@ -100,7 +100,7 @@ async def test_unrecognised_id_is_not_reported_as_success():
     """
     service = _service({"thread-id": HttpError(_FakeResp(404), b"{}")})
 
-    result = await _run(service, message_ids=["thread-id"], add_label_ids=["TRASH"])
+    result = await _run(service, message_ids=["thread-id"], add_label_ids=["STARRED"])
 
     assert "Applied: 0/1" in result
     assert "No such message (1)" in result
@@ -116,13 +116,13 @@ async def test_unrecognised_id_is_not_reported_as_success():
 async def test_mixed_batch_counts_only_what_landed():
     service = _service(
         {
-            "msg-good": ["INBOX", "TRASH"],
+            "msg-good": ["INBOX", "STARRED"],
             "msg-gone": HttpError(_FakeResp(404), b"{}"),
         }
     )
 
     result = await _run(
-        service, message_ids=["msg-good", "msg-gone"], add_label_ids=["TRASH"]
+        service, message_ids=["msg-good", "msg-gone"], add_label_ids=["STARRED"]
     )
 
     assert "Applied: 1/2" in result
@@ -146,7 +146,7 @@ async def test_read_back_failure_is_reported_as_unverified():
     """A 500 on the read-back is not a 404 — we cannot claim either outcome."""
     service = _service({"msg-1": HttpError(_FakeResp(500), b"{}")})
 
-    result = await _run(service, message_ids=["msg-1"], add_label_ids=["TRASH"])
+    result = await _run(service, message_ids=["msg-1"], add_label_ids=["STARRED"])
 
     assert "Applied: 0/1" in result
     assert "Could not verify (1): msg-1" in result
@@ -179,7 +179,7 @@ async def test_missing_batch_result_is_not_applied_for_remove_only_request():
 async def test_retryable_batch_read_is_retried_sequentially(monkeypatch):
     monkeypatch.setattr("gmail.gmail_tools.GMAIL_RATE_LIMIT_BACKOFF", 0)
     monkeypatch.setattr("gmail.gmail_tools.GMAIL_REQUEST_DELAY", 0)
-    outcomes = iter([HttpError(_FakeResp(429), b"{}"), ["TRASH"]])
+    outcomes = iter([HttpError(_FakeResp(429), b"{}"), ["STARRED"]])
     service = _service({})
 
     def message_get(**kwargs):
@@ -193,7 +193,7 @@ async def test_retryable_batch_read_is_retried_sequentially(monkeypatch):
 
     service.users().messages().get.side_effect = message_get
 
-    result = await _run(service, message_ids=["msg-1"], add_label_ids=["TRASH"])
+    result = await _run(service, message_ids=["msg-1"], add_label_ids=["STARRED"])
 
     assert "Applied: 1/1" in result
     assert service.users().messages().get.call_count == 2
@@ -205,7 +205,7 @@ async def test_verify_false_makes_no_reads_and_says_so():
     service = _service({})
 
     result = await _run(
-        service, message_ids=["msg-1", "msg-2"], add_label_ids=["TRASH"], verify=False
+        service, message_ids=["msg-1", "msg-2"], add_label_ids=["STARRED"], verify=False
     )
 
     assert "Requested label changes for 2 message ID(s)" in result
@@ -218,14 +218,14 @@ async def test_sequential_fallback_classifies_when_batch_is_unavailable(monkeypa
     monkeypatch.setattr("gmail.gmail_tools.GMAIL_REQUEST_DELAY", 0)
     service = _service(
         {
-            "msg-good": ["TRASH"],
+            "msg-good": ["STARRED"],
             "msg-gone": HttpError(_FakeResp(404), b"{}"),
         },
         batch_available=False,
     )
 
     result = await _run(
-        service, message_ids=["msg-good", "msg-gone"], add_label_ids=["TRASH"]
+        service, message_ids=["msg-good", "msg-gone"], add_label_ids=["STARRED"]
     )
 
     assert "Applied: 1/2" in result
@@ -235,12 +235,12 @@ async def test_sequential_fallback_classifies_when_batch_is_unavailable(monkeypa
 @pytest.mark.asyncio
 async def test_batch_modify_is_still_called_once_with_all_ids():
     """Verification is additive — it must not replace the batchModify call."""
-    service = _service({"msg-1": ["TRASH"], "msg-2": ["TRASH"]})
+    service = _service({"msg-1": ["STARRED"], "msg-2": ["STARRED"]})
 
-    await _run(service, message_ids=["msg-1", "msg-2"], add_label_ids=["TRASH"])
+    await _run(service, message_ids=["msg-1", "msg-2"], add_label_ids=["STARRED"])
 
     service.users().messages().batchModify.assert_called_once_with(
-        userId="me", body={"ids": ["msg-1", "msg-2"], "addLabelIds": ["TRASH"]}
+        userId="me", body={"ids": ["msg-1", "msg-2"], "addLabelIds": ["STARRED"]}
     )
 
 
@@ -325,13 +325,13 @@ async def test_thread_ids_use_threads_modify_and_report_per_thread(no_backoff):
 
 @pytest.mark.asyncio
 async def test_message_and_thread_ids_can_be_combined():
-    service = _service({"msg-1": ["INBOX", "TRASH"]})
+    service = _service({"msg-1": ["INBOX", "STARRED"]})
     service.users().threads().modify.return_value.execute.return_value = {}
     result = await _run(
         service,
         message_ids=["msg-1"],
         thread_ids=["t-1"],
-        add_label_ids=["TRASH"],
+        add_label_ids=["STARRED"],
     )
     assert "Label changes for 1 message ID(s)" in result
     assert "Label changes for 1 thread ID(s)" in result
@@ -340,7 +340,7 @@ async def test_message_and_thread_ids_can_be_combined():
 @pytest.mark.asyncio
 async def test_requires_message_or_thread_ids():
     with pytest.raises(Exception, match="message_ids or thread_ids"):
-        await _run(Mock(), add_label_ids=["TRASH"])
+        await _run(Mock(), add_label_ids=["STARRED"])
 
 
 @pytest.mark.asyncio
@@ -394,7 +394,7 @@ async def test_message_failure_keeps_thread_report():
             service,
             message_ids=["msg-1"],
             thread_ids=["t-1"],
-            add_label_ids=["TRASH"],
+            add_label_ids=["STARRED"],
         )
     message = str(excinfo.value)
     assert "message_ids failed" in message

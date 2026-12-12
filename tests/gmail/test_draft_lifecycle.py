@@ -1,9 +1,9 @@
-"""draft_gmail_message lifecycle: action='update' / 'delete' on the one existing tool.
+"""draft_gmail_message lifecycle: action='update' / 'list' on the one existing tool.
 
-Zero new tools by design - update and delete are Gmail API methods
-(users.drafts.update / users.drafts.delete) surfaced as an action parameter,
-matching the server's manage_* consolidation style. All three actions ride the
-gmail.compose scope the tool already declares, so no deployment re-consents.
+Both are Gmail API methods (users.drafts.update / users.drafts.list) surfaced as
+an action parameter, matching the server's manage_* consolidation style. Deleting
+is a separate tool, because the user approves it: see
+test_ask_before_send_and_delete.py.
 
 The exact-call assertions are deliberate (not just "it returned text"): a Mock
 accepts any kwargs, and an unsupported parameter slipping into a drafts.* call
@@ -135,22 +135,6 @@ class TestActionValidation:
         service.users.assert_not_called()
 
     @pytest.mark.asyncio
-    async def test_delete_requires_draft_id(self):
-        service = Mock()
-        with pytest.raises(UserInputError, match="requires 'draft_id'"):
-            await _call(service, action="delete")
-        service.users.assert_not_called()
-
-    @pytest.mark.asyncio
-    async def test_delete_rejects_content_args_naming_them(self):
-        """Content args with delete mean the caller probably wanted update -
-        refuse loudly BEFORE an unrecoverable delete, and name the culprits."""
-        service = Mock()
-        with pytest.raises(UserInputError, match=r"body, subject.*action='update'"):
-            await _call(service, action="delete", draft_id="r-1", subject="S", body="B")
-        service.users.assert_not_called()
-
-    @pytest.mark.asyncio
     async def test_update_rejects_forward_message_id(self):
         service = Mock()
         with pytest.raises(UserInputError, match="forward"):
@@ -184,36 +168,6 @@ class TestActionValidation:
         with pytest.raises(UserInputError, match="reply_all"):
             await _call(service, action="list", reply_all=True)
         service.users.assert_not_called()
-
-
-class TestDelete:
-    @pytest.mark.asyncio
-    async def test_delete_calls_drafts_delete_exactly(self):
-        service = Mock()
-        service.users().drafts().delete().execute.return_value = ""
-        service.users().drafts().delete.reset_mock()
-
-        result = await _call(service, action="delete", draft_id="r-1")
-
-        service.users().drafts().delete.assert_called_once_with(userId="me", id="r-1")
-        assert "permanently deleted" in result
-        assert "does not go to Trash" in result
-
-    @pytest.mark.asyncio
-    async def test_delete_404_becomes_actionable_error(self):
-        service = Mock()
-        service.users().drafts().delete().execute.side_effect = _http_error(404)
-
-        with pytest.raises(UserInputError, match="not found"):
-            await _call(service, action="delete", draft_id="r-gone")
-
-    @pytest.mark.asyncio
-    async def test_delete_non_404_is_not_masked(self):
-        service = Mock()
-        service.users().drafts().delete().execute.side_effect = _http_error(500)
-
-        with pytest.raises(HttpError):
-            await _call(service, action="delete", draft_id="r-1")
 
 
 class TestUpdate:
@@ -1140,14 +1094,6 @@ class TestUpdateMustChangeSomething:
 
         service.users().drafts().create.assert_not_called()
 
-    @pytest.mark.asyncio
-    async def test_delete_with_only_draft_id_still_works(self):
-        """delete takes ONLY draft_id by design - the guard must not catch it."""
-        service = _mock_service()
-        result = await _call(service, action="delete", draft_id="r-1")
-        service.users().drafts().delete.assert_called_with(userId="me", id="r-1")
-        assert "permanently deleted" in result
-
 
 # ---------------------------------------------------------------------------
 # action='list' - the only way to obtain a Draft ID you were not handed.
@@ -1264,9 +1210,8 @@ class TestListDrafts:
         [
             {"action": "create", "to": "a@example.com", "subject": "s", "body": "b"},
             {"action": "update", "draft_id": "r-1", "body": "b"},
-            {"action": "delete", "draft_id": "r-1"},
         ],
-        ids=["create", "update", "delete"],
+        ids=["create", "update"],
     )
     async def test_query_is_rejected_outside_list(self, kwargs):
         service = Mock()
@@ -1274,7 +1219,6 @@ class TestListDrafts:
             await _call(service, query="older_than:14d", **kwargs)
         service.users().drafts().create.assert_not_called()
         service.users().drafts().update.assert_not_called()
-        service.users().drafts().delete.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_per_draft_reads_never_pass_metadataHeaders(self):
@@ -1341,9 +1285,9 @@ class TestListDrafts:
 
     @pytest.mark.asyncio
     async def test_empty_placeholders_for_unset_arguments_are_tolerated(self):
-        """Some clients send ""/[] for every argument they did not set. 'delete'
-        already tolerates that (truthiness); 'list' rejecting it would leave
-        those clients unable to list at all. "" only MEANS something on update."""
+        """Some clients send ""/[] for every argument they did not set. 'list'
+        rejecting that would leave those clients unable to list at all. "" only
+        MEANS something on update."""
         service = _list_service(_TWO_DRAFTS)
         result = await _call(
             service, action="list", cc="", subject="", attachments=[], clear_fields=[]
@@ -1514,16 +1458,13 @@ class TestClearFields:
         )
         assert "Cc:" not in _sent_message_bytes(service).decode("utf-8", "replace")
 
-    @pytest.mark.parametrize("action", ["create", "delete", "list"])
+    @pytest.mark.parametrize("action", ["create", "list"])
     @pytest.mark.asyncio
     async def test_rejected_outside_update(self, action):
         service = _list_service(_TWO_DRAFTS)
         kwargs = {"action": action, "clear_fields": ["cc"]}
-        if action == "delete":
-            kwargs["draft_id"] = "r-1"
         with pytest.raises(UserInputError, match="only applies to action='update'"):
             await _call(service, **kwargs)
-        service.users().drafts().delete.assert_not_called()
         service.users().drafts().create.assert_not_called()
         service.users().drafts().list.assert_not_called()
 

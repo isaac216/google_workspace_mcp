@@ -113,6 +113,7 @@ from gmail.gmail_helpers import (
     draft_needs_stored_parts,
     draft_reference,
     ensure_draft_unchanged,
+    ensure_subject_matches,
     fetch_attachment_backed_bodies,
     format_filter_apply_result,
     format_html_links,
@@ -120,7 +121,9 @@ from gmail.gmail_helpers import (
     html_newlines_to_br,
     html_to_text_preserving_breaks,
     modify_gmail_thread_labels,
+    move_messages,
     read_gmail_message_page,
+    reject_removal_labels,
     send_message_once,
     thread_message_status,
     update_gmail_filter,
@@ -148,6 +151,11 @@ INCLUDE_LINKS_DESCRIPTION = (
     "When True, append a LINKS section listing the http(s) URLs from the HTML "
     "body that the text output omits. Only applies to body_format='text'."
 )
+
+# Claude Code then asks a person on every call, in every permission mode. An email
+# can carry instructions for the agent reading it; sending and deleting must never
+# follow from those without someone agreeing to it.
+ASK_USER_EVERY_TIME = {"anthropic/requiresUserInteraction": True}
 
 # Keep ``None`` valid at runtime without publishing it as an ``anyOf`` branch.
 # Cowork needs a top-level array schema, while Moonshot rejects the previous
@@ -2662,6 +2670,7 @@ async def get_gmail_attachment_content(
         idempotentHint=False,
         openWorldHint=True,
     ),
+    meta=ASK_USER_EVERY_TIME,
 )
 @handle_http_errors("send_gmail_message", service_type="gmail")
 @require_google_service("gmail", ["gmail_read", GMAIL_SEND_SCOPE])
@@ -3560,14 +3569,14 @@ async def draft_gmail_message(
         ),
     ] = None,
     action: Annotated[
-        Literal["create", "update", "delete", "list"],
+        Literal["create", "update", "list"],
         Field(
-            description="'create' (default) makes a new draft. 'update' revises draft_id in place, keeping its to/cc/bcc/subject/sender/attachments/priority unless passed: without a body only to/cc/bcc/subject change, with a body the message is rebuilt around it. 'delete' permanently deletes draft_id, bypassing Trash. 'list' returns drafts with their Draft IDs.",
+            description="'create' (default) makes a new draft. 'update' revises draft_id in place, keeping its to/cc/bcc/subject/sender/attachments/priority unless passed: without a body only to/cc/bcc/subject change, with a body the message is rebuilt around it. 'list' returns drafts with their Draft IDs.",
         ),
     ] = "create",
     draft_id: Annotated[
         Optional[str],
-        Field(description="Draft to update or delete."),
+        Field(description="Draft to update."),
     ] = None,
     expected_message_id: Annotated[
         Optional[str],
@@ -3601,10 +3610,10 @@ async def draft_gmail_message(
     ] = None,
 ) -> str:
     """
-    Creates a draft email in the user's Gmail account, or updates, deletes or lists
-    existing drafts via action. Supports new, reply, and forward drafts with optional
-    attachments. Supports Gmail's "Send As" feature to draft from configured alias
-    addresses.
+    Creates a draft email in the user's Gmail account, or updates or lists existing
+    drafts via action; delete one with delete_gmail_draft. Supports new, reply, and
+    forward drafts with optional attachments. Supports Gmail's "Send As" feature to
+    draft from configured alias addresses.
 
     To save a forward as a draft for review, pass forward_message_id. The original
     subject, body (quoted with a "Forwarded message" header), and attachments are
@@ -3670,8 +3679,8 @@ async def draft_gmail_message(
             unless they are already in To. Not accepted with action='update'.
         priority (Optional[str]): 'high' or 'low' adds priority headers. Omitted means
             'normal', or the draft's own priority on action='update'.
-        action (str): 'create' (default), 'update', 'delete' or 'list'.
-        draft_id (Optional[str]): Draft to update or delete.
+        action (str): 'create' (default), 'update' or 'list'.
+        draft_id (Optional[str]): Draft to update.
         expected_message_id (Optional[str]): action='update' only, and required there.
             Message ID of the draft version the change is based on.
         page_size (int): Drafts per page for action='list', 1 to 100.
@@ -3763,9 +3772,6 @@ async def draft_gmail_message(
 
         # List drafts with their IDs
         draft_gmail_message(action="list")
-
-        # Permanently delete a draft, bypassing Trash
-        draft_gmail_message(action="delete", draft_id="r-123")
     """
     logger.info(
         f"[draft_gmail_message] Invoked. Action: '{action}', Email: '{user_google_email}', "
@@ -3874,17 +3880,6 @@ async def draft_gmail_message(
         raise UserInputError(f"action='{action}' requires 'draft_id'.")
     else:
         _ensure_drafts_can_be_changed(service)
-
-    if action == "delete":
-        if supplied_content:
-            raise UserInputError(
-                "action='delete' takes only draft_id; got "
-                f"{', '.join(supplied_content)}. Did you mean action='update'?"
-            )
-        await _execute_draft_request(
-            service.users().drafts().delete(userId="me", id=draft_id), draft_id
-        )
-        return f"Draft {draft_id} permanently deleted; it does not go to Trash."
 
     is_update = action == "update"
     if is_update and not (expected_message_id or "").strip():
@@ -4199,6 +4194,83 @@ async def draft_gmail_message(
     )
     reference = draft_reference(created_draft.get("id"), created_draft)
     return f"Draft created{attachment_info}! {reference}{quote_note}"
+
+
+def _describe_draft(meta: Dict[str, Any]) -> str:
+    """Summarize a draft so that a deleted one can be written again."""
+    lines = [
+        f"{name}: {meta[name.lower()]}"
+        for name in ("To", "Cc", "Bcc", "Subject")
+        if meta[name.lower()]
+    ]
+    if files := [a["filename"] for a in _extract_attachments(meta["payload"])]:
+        lines.append(f"Attachments: {', '.join(files)}")
+    bodies = _extract_message_bodies(meta["payload"])
+    lines += ["", _format_body_content(bodies["text"], bodies["html"])]
+    return "\n".join(lines)
+
+
+@server.tool(
+    title="Delete Gmail Draft",
+    annotations=ToolAnnotations(
+        readOnlyHint=False,
+        destructiveHint=True,
+        idempotentHint=False,
+        openWorldHint=True,
+    ),
+    meta=ASK_USER_EVERY_TIME,
+)
+@handle_http_errors("delete_gmail_draft", service_type="gmail")
+@require_google_service("gmail", GMAIL_DRAFTS_SCOPE)
+async def delete_gmail_draft(
+    service,
+    user_google_email: str,
+    draft_id: Annotated[
+        str,
+        Field(description="Draft ID, from draft_gmail_message(action='list')."),
+    ],
+    expected_message_id: Annotated[
+        str,
+        Field(
+            description="Message ID of the draft version you read, from the same list. If the draft was saved again since, it is not deleted.",
+        ),
+    ],
+    subject: Annotated[
+        str,
+        Field(
+            description="The draft's subject, '' if it has none. The user sees it when asked to approve, so it must match the draft or nothing is deleted.",
+        ),
+    ],
+) -> str:
+    """
+    Permanently deletes one draft, bypassing Trash. The user is asked to approve
+    every call. Returns the deleted recipients, subject and text, so the draft can
+    be written again; attachments are only listed by name.
+
+    Args:
+        user_google_email (str): The user's Google email address. Required.
+        draft_id (str): Draft to delete.
+        expected_message_id (str): Message ID of the draft version that was read.
+        subject (str): The draft's subject, '' if it has none.
+
+    Returns:
+        str: Confirmation, followed by the content of the deleted draft.
+    """
+    logger.info(
+        f"[delete_gmail_draft] Invoked. Email: '{user_google_email}', Draft ID: '{draft_id}'"
+    )
+    meta = await _fetch_draft_metadata(service, draft_id)
+    ensure_draft_unchanged(draft_id, meta["message_id"], expected_message_id)
+    ensure_subject_matches(f"Draft '{draft_id}'", meta["subject"] or "", subject)
+    # Gmail stores a long body apart from the message.
+    await fetch_attachment_backed_bodies(
+        service, [{"id": meta["message_id"], "payload": meta["payload"]}]
+    )
+    content = _describe_draft(meta)
+    await _execute_draft_request(
+        service.users().drafts().delete(userId="me", id=draft_id), draft_id
+    )
+    return f"Draft {draft_id} permanently deleted. Its content was:\n\n{content}"
 
 
 def _format_thread_content(
@@ -5075,7 +5147,8 @@ async def modify_gmail_message_labels(
     """
     Adds or removes labels from a Gmail message.
     To archive an email, remove the INBOX label.
-    To delete an email, add the TRASH label.
+    Adding TRASH or SPAM is refused: use trash_gmail_messages. Removing them takes
+    an email back out.
 
     Args:
         user_google_email (str): The user's Google email address. Required.
@@ -5089,6 +5162,7 @@ async def modify_gmail_message_labels(
     logger.info(
         f"[modify_gmail_message_labels] Invoked. Email: '{user_google_email}', Message ID: '{message_id}'"
     )
+    reject_removal_labels(add_label_ids)
 
     if not add_label_ids and not remove_label_ids:
         raise UserInputError(
@@ -5256,6 +5330,7 @@ async def batch_modify_gmail_message_labels(
     remove_label_ids=["UNREAD"]. Each thread reports its own outcome.
     message_ids and thread_ids can be combined; at least one is required, as is
     at least one of add_label_ids or remove_label_ids.
+    Adding TRASH or SPAM is refused: use trash_gmail_messages.
 
     Args:
         user_google_email (str): The user's Google email address. Required.
@@ -5275,6 +5350,7 @@ async def batch_modify_gmail_message_labels(
     logger.info(
         f"[batch_modify_gmail_message_labels] Invoked. Email: '{user_google_email}', Message IDs: '{message_ids}', Thread IDs: '{thread_ids}'"
     )
+    reject_removal_labels(add_label_ids)
 
     if not add_label_ids and not remove_label_ids:
         raise UserInputError(
@@ -5365,3 +5441,49 @@ async def batch_modify_gmail_message_labels(
         lines.append("")
         lines.append(thread_report)
     return "\n".join(lines)
+
+
+@server.tool(
+    title="Trash Gmail Messages",
+    annotations=ToolAnnotations(
+        readOnlyHint=False,
+        destructiveHint=True,
+        idempotentHint=True,
+        openWorldHint=True,
+    ),
+    meta=ASK_USER_EVERY_TIME,
+)
+@handle_http_errors("trash_gmail_messages", service_type="gmail")
+@require_google_service("gmail", GMAIL_MODIFY_SCOPE)
+async def trash_gmail_messages(
+    service,
+    user_google_email: str,
+    messages: Annotated[
+        JsonDict,
+        Field(
+            description="Maps each message ID to that message's subject ('' if it has none), at most 50. The user sees the subjects when asked to approve, so every one must match its message or nothing is moved.",
+        ),
+    ],
+    destination: Annotated[
+        Literal["trash", "spam"],
+        Field(description="Gmail empties both after 30 days."),
+    ] = "trash",
+) -> str:
+    """
+    Moves messages to Trash or Spam. The user is asked to approve every call. It
+    never deletes permanently: undo by removing the TRASH or SPAM label and adding
+    INBOX with modify_gmail_message_labels.
+
+    Args:
+        user_google_email (str): The user's Google email address. Required.
+        messages (Dict[str, str]): Message IDs, each with its message's subject.
+        destination (str): 'trash' (default) or 'spam'.
+
+    Returns:
+        str: The messages that were moved.
+    """
+    logger.info(
+        f"[trash_gmail_messages] Invoked. Email: '{user_google_email}', count={len(messages)}, destination={destination}"
+    )
+    subjects = {key: str(subject or "") for key, subject in messages.items()}
+    return await move_messages(service, subjects, destination)

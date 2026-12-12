@@ -34,6 +34,7 @@ These mirror the MCP server's own flags. **Default setup**: use stdio transport 
 | `--disabled-tools send_gmail_message` | Block individual tools by name. Composes with every option above |
 
 Gmail permission levels: `readonly`, `create_drafts`, `manage_drafts`, `organize`, `drafts`, `send`, `full` (cumulative). `create_drafts` uses the `gmail.drafts.create` scope, which can only create drafts; `manage_drafts` uses `gmail.drafts`, which can also change and delete them. Neither can send, while the `gmail.modify` and `gmail.compose` scopes requested from `organize` upward can.
+`send_gmail_message`, `delete_gmail_draft` and `trash_gmail_messages` are marked `_meta["anthropic/requiresUserInteraction"]`, so Claude Code asks a person on every call in every permission mode. With `gmail:full`, `manage_gmail_filter` can still forward or trash mail without asking; block it with `--disabled-tools manage_gmail_filter`.
 Tasks permission levels: `readonly`, `manage`, `full` (cumulative; `manage` allows create/update/move but excludes delete).
 Other services: `readonly`, `full`.
 

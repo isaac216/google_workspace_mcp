@@ -4,8 +4,8 @@ MCP tools for Gmail message search, sending, drafting, labels, and filters. All 
 
 ## Contents
 - Search & Read: search_gmail_messages, get_gmail_message_content, get_gmail_messages_content_batch, get_gmail_thread_content, get_gmail_threads_content_batch, get_gmail_attachment_content
-- Send & Draft: send_gmail_message, draft_gmail_message
-- Label Management: list_gmail_labels, manage_gmail_label, modify_gmail_message_labels, batch_modify_gmail_message_labels
+- Send & Draft: send_gmail_message, draft_gmail_message, delete_gmail_draft
+- Label Management: list_gmail_labels, manage_gmail_label, modify_gmail_message_labels, batch_modify_gmail_message_labels, trash_gmail_messages
 - Filter Management: list_gmail_filters, manage_gmail_filter
 - Tips
 
@@ -128,12 +128,12 @@ Send an email. Supports new messages, replies, forwards, HTML, attachments, CC/B
 - **Base64 content**: `{"content": "base64data", "filename": "doc.pdf"}` -- optionally add `"mime_type"` (must be standard base64, not urlsafe)
 
 ### draft_gmail_message
-Create, update, delete, or list drafts. Creating has the same capabilities as send (including forwards and reply_all).
+Create, update, or list drafts. Creating has the same capabilities as send (including forwards and reply_all). To delete one, use `delete_gmail_draft`.
 
 | Parameter | Type | Required | Default | Notes |
 |-----------|------|----------|---------|-------|
-| action | string | no | "create" | "create", "update", "delete", or "list" |
-| draft_id | string | for update/delete | | Stable across updates; find it with action="list" |
+| action | string | no | "create" | "create", "update", or "list" |
+| draft_id | string | for update | | Stable across updates; find it with action="list" |
 | expected_message_id | string | for update | | Message ID of the draft version you read or wrote, returned by list, create and update. Changes on every save, so an update based on an older version is refused |
 | clear_fields | array | no | | update only: any of "to", "cc", "bcc", "subject", "attachments" to empty |
 | page_size | integer | no | 25 | list only, max 100 |
@@ -160,9 +160,19 @@ Create, update, delete, or list drafts. Creating has the same capabilities as se
 | quote_original | boolean | no | false | Quote the message being replied to, as Gmail web does (requires thread_id); if the quote cannot be built the result says why |
 | priority | string | no | | `high` or `low` adds Importance / X-Priority / Priority headers that Outlook, Apple Mail and Thunderbird display; Gmail does not show them. Omitted means `normal`, or the draft's own priority on update |
 
-On `action="update"`, omitted or blank to/cc/bcc/subject/From/attachments/priority are kept; passing `attachments` replaces the stored ones. An update that changes only to/cc/bcc/subject patches the stored message in place; any other update needs `body` and rebuilds the message around it, so pass `quote_original` again to keep a quoted reply. `forward_message_id` and `reply_all` apply to create only. `action="delete"` is permanent (no Trash).
+On `action="update"`, omitted or blank to/cc/bcc/subject/From/attachments/priority are kept; passing `attachments` replaces the stored ones. An update that changes only to/cc/bcc/subject patches the stored message in place; any other update needs `body` and rebuilds the message around it, so pass `quote_original` again to keep a quoted reply. `forward_message_id` and `reply_all` apply to create only.
 
 Operational Gmail settings errors such as rate limits abort draft creation instead of silently falling back to a potentially unintended sender.
+
+### delete_gmail_draft
+Permanently delete one draft (not moved to Trash). Claude Code asks the user to approve every call. Returns the deleted recipients, subject and text.
+
+| Parameter | Type | Required | Default | Notes |
+|-----------|------|----------|---------|-------|
+| user_google_email | string | yes | | |
+| draft_id | string | yes | | From `draft_gmail_message(action="list")` |
+| expected_message_id | string | yes | | Message ID of the version you read, from the same list; not deleted if the draft was saved again since |
+| subject | string | yes | | The draft's subject, empty string if none. The user sees it in the prompt; nothing is deleted if it does not match |
 
 ---
 
@@ -219,12 +229,22 @@ Add or remove labels on multiple messages, or on every message of whole threads,
 | remove_label_ids | array of strings | no | | Label IDs to remove |
 | verify | boolean | no | true | Read messages back and report which ids actually changed (Gmail silently ignores unknown ids). Set false for very large sweeps. Not needed for thread_ids |
 
-**Common label operations:**
+**Common label operations** (`modify_gmail_message_labels`, `batch_modify_gmail_message_labels`)**:**
 - Archive: remove `"INBOX"`
 - Mark read: remove `"UNREAD"`
 - Mark unread: add `"UNREAD"`
 - Star: add `"STARRED"`
-- Trash: add `"TRASH"`
+- Take out of Trash or Spam: remove `"TRASH"` or `"SPAM"`, add `"INBOX"`
+- Adding `"TRASH"` or `"SPAM"` is refused: use `trash_gmail_messages`
+
+### trash_gmail_messages
+Move messages to Trash or Spam. Claude Code asks the user to approve every call. Never deletes permanently.
+
+| Parameter | Type | Required | Default | Notes |
+|-----------|------|----------|---------|-------|
+| user_google_email | string | yes | | |
+| messages | object | yes | | Message ID to that message's subject (empty string if none), at most 50. The user sees the subjects in the prompt; nothing is moved if any does not match |
+| destination | string | no | "trash" | "trash" or "spam"; Gmail empties both after 30 days |
 
 ---
 
