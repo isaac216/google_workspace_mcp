@@ -101,8 +101,8 @@ Send an email. Supports new messages, replies, forwards, HTML, attachments, CC/B
 
 | Parameter | Type | Required | Default | Notes |
 |-----------|------|----------|---------|-------|
-| to | string | conditional | | Recipient address. Required unless reply_all derives it; always required when forwarding |
-| subject | string | conditional | | Required for a new message. Optional when replying with thread_id (inherited, "Re:" added if absent) or forwarding (defaults to "Fwd: <original subject>") |
+| to | string | yes | | Always required when sending, also for replies |
+| subject | string | yes | | Always required when sending, also for replies and forwards |
 | body | string | conditional | | Plain text or HTML content. Required unless forwarding, where it is an optional note prepended above the original |
 | body_format | string | no | "plain" | "plain" or "html" |
 | direction | string | no | "auto" | Base text direction: "auto" (from the first strong character), "ltr" or "rtl". On a forward it orients the note |
@@ -116,7 +116,9 @@ Send an email. Supports new messages, replies, forwards, HTML, attachments, CC/B
 | thread_id | string | no | | Thread ID for replies; defaults to its latest non-draft, non-trash message with an RFC `Message-ID` |
 | in_reply_to | string | no | | RFC Message-ID of a specific reply target; omit to reply to the latest eligible message |
 | references | string | no | | Optional Message-ID ancestry chain; normally derived from thread_id |
-| reply_all | boolean | no | false | Derive recipients from the thread: To = sender being replied to, Cc = other participants (minus you and from_email). Requires thread_id; explicit to/cc win |
+| reply_all | boolean | no | false | Not accepted when sending: list every recipient in to and cc instead |
+| original_subject | string | conditional | | Required with forward_message_id or quote_original: exact subject of that message; nothing is sent if it does not match |
+| original_attachments | array of strings | conditional | | Required when forwarding a message with attachments: all their file names; nothing is sent if they do not match |
 | quote_original | boolean | no | false | Include the message being replied to as a quoted original (requires thread_id) |
 | include_signature | boolean | no | true | Append Gmail signature if available |
 | attachments | array | no | | See attachment format below |

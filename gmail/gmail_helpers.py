@@ -7,7 +7,9 @@ import base64
 import binascii
 import codecs
 import contextlib
+import functools
 import hashlib
+import inspect
 import itertools
 import logging
 import re
@@ -2222,3 +2224,104 @@ def reject_removal_labels(add_label_ids: Optional[Iterable[str]]) -> None:
             f"Adding {' or '.join(sorted(removal))} is not allowed here, because the "
             "user has to approve it. Use trash_gmail_messages instead."
         )
+
+
+def _attachment_names(payload: Mapping[str, Any]) -> List[str]:
+    """File names of a message payload's attachments, nested parts included."""
+    names = [payload["filename"]] if payload.get("filename") else []
+    for part in payload.get("parts", []) or []:
+        names.extend(_attachment_names(part))
+    return names
+
+
+async def _fetch_original_message(service, arguments: Mapping[str, Any]) -> dict:
+    """Return the message a send would forward, or the latest one it would quote."""
+    if arguments["forward_message_id"]:
+        return await asyncio.to_thread(
+            service.users()
+            .messages()
+            .get(userId="me", id=arguments["forward_message_id"], format="full")
+            .execute
+        )
+    thread = await asyncio.to_thread(
+        service.users()
+        .threads()
+        .get(
+            userId="me",
+            id=arguments["thread_id"],
+            format="metadata",
+            metadataHeaders=["Subject"],
+        )
+        .execute
+    )
+    return (thread.get("messages") or [{}])[0]
+
+
+async def ensure_send_is_visible(service, arguments: Mapping[str, Any]) -> None:
+    """Refuse a send unless its arguments show everything that would go out.
+
+    The person approving a send sees the tool's arguments and nothing else. The
+    send tool can fill in recipients, a subject, a forwarded body and its
+    attachments on its own, and those would go out unseen.
+    """
+    if arguments["reply_all"]:
+        raise UserInputError(
+            "Nothing was sent. reply_all is not accepted when sending, because the "
+            "user approving it cannot see who it adds. Read the thread and pass "
+            "every recipient in 'to' and 'cc'."
+        )
+    missing = [
+        name for name in ("to", "subject") if not (arguments[name] or "").strip()
+    ]
+    if missing:
+        raise UserInputError(
+            f"Nothing was sent. Pass {' and '.join(repr(m) for m in missing)} "
+            "explicitly, also for replies and forwards, so the user approving the "
+            "send can see it."
+        )
+
+    forwarding = bool(arguments["forward_message_id"])
+    quoting = bool(arguments["quote_original"] and arguments["thread_id"])
+    if not forwarding and not quoting:
+        return
+
+    original = await _fetch_original_message(service, arguments)
+    payload = original.get("payload", {})
+    subject = next(
+        (
+            h["value"]
+            for h in payload.get("headers", [])
+            if h["name"].lower() == "subject"
+        ),
+        "",
+    )
+    claimed = arguments["original_subject"]
+    if claimed is None or " ".join(claimed.split()) != " ".join(subject.split()):
+        raise UserInputError(
+            f"Nothing was sent. The original message's subject is '{subject}'. Check "
+            "that it is the one the user means, then pass exactly that as "
+            "'original_subject'."
+        )
+    if forwarding and arguments["include_forwarded_attachments"]:
+        names = _attachment_names(payload)
+        if sorted(arguments["original_attachments"] or []) != sorted(names):
+            raise UserInputError(
+                "Nothing was sent. The original message's attachments are "
+                f"{names}. Pass exactly these as 'original_attachments', or set "
+                "include_forwarded_attachments to false."
+            )
+
+
+def require_visible_send(func):
+    """Apply :func:`ensure_send_is_visible` before the wrapped send tool runs."""
+    signature = inspect.signature(func)
+
+    @functools.wraps(func)
+    async def guarded(service, *args, **kwargs):
+        bound = signature.bind(service, *args, **kwargs)
+        bound.apply_defaults()
+        await ensure_send_is_visible(service, bound.arguments)
+        return await func(service, *args, **kwargs)
+
+    guarded.checks_visible_send = True
+    return guarded

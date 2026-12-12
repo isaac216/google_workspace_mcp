@@ -112,6 +112,7 @@ from gmail.gmail_helpers import (
     read_gmail_message_page,
     rebuild_draft_mime,
     reject_removal_labels,
+    require_visible_send,
     send_message_once,
     update_gmail_filter,
 )
@@ -2674,6 +2675,7 @@ async def get_gmail_attachment_content(
 )
 @handle_http_errors("send_gmail_message", service_type="gmail")
 @require_google_service("gmail", ["gmail_read", GMAIL_SEND_SCOPE])
+@require_visible_send
 async def send_gmail_message(
     service,
     user_google_email: str,
@@ -2773,9 +2775,21 @@ async def send_gmail_message(
     reply_all: Annotated[
         bool,
         Field(
-            description="Whether to derive reply-all recipients from the thread: To = the sender being replied to, Cc = the other participants, excluding the authenticated account and from_email. Requires thread_id. Explicit to/cc win; when cc is omitted the sender being replied to is added to the derived Cc if they are not already in To. Defaults to false.",
+            description="Not accepted when sending: the user approves what is shown in the arguments, and this would add recipients they cannot see. Read the thread, then pass every recipient in to and cc. (draft_gmail_message does accept it.)",
         ),
     ] = False,
+    original_subject: Annotated[
+        Optional[str],
+        Field(
+            description="Required with forward_message_id or quote_original: the exact subject of the message being forwarded or quoted ('' if it has none), so the user sees what goes out. Nothing is sent if it does not match.",
+        ),
+    ] = None,
+    original_attachments: Annotated[
+        Optional[StringList],
+        Field(
+            description="Required when forwarding a message that has attachments, unless include_forwarded_attachments is false: the file names of all its attachments, so the user sees what goes out. Nothing is sent if they do not match.",
+        ),
+    ] = None,
 ) -> str:
     """
     Sends an email using the user's Gmail account. Supports new emails, replies, and
@@ -2798,9 +2812,7 @@ async def send_gmail_message(
 
     Args:
         to (str): Recipient email address.
-        subject (str): Email subject. Required for a new message. Optional when replying
-            with thread_id (inherits the parent message's subject) or forwarding (then
-            defaults to 'Fwd: <original subject>').
+        subject (str): Email subject. Always required, also for replies and forwards.
         body (str): Email body content. Required unless forwarding (then an optional prepended note).
         body_format (Literal['plain', 'html']): Body format (and prepended note format when forwarding). Defaults to 'plain'.
         forward_message_id (Optional[str]): Gmail message ID to forward. When set, the tool forwards that message.
@@ -2835,12 +2847,11 @@ async def send_gmail_message(
             the send.
         quote_original (bool): Whether to append the message being replied to as a quoted
             original. Only has an effect when thread_id is provided.
-        reply_all (bool): Whether to derive reply-all recipients from the thread: To = the
-            sender being replied to, Cc = the other participants, excluding the authenticated
-            account and from_email. Requires thread_id. Explicit to/cc win over the derived
-            values; when cc is omitted, the sender being replied to is added to the derived Cc
-            unless they are already in To (so an explicit 'to' that redirects the reply still
-            keeps them on it).
+        reply_all (bool): Not accepted when sending; pass every recipient in to and cc.
+        original_subject (Optional[str]): Exact subject of the message being forwarded
+            or quoted. Required in both cases.
+        original_attachments (Optional[List[str]]): File names of the forwarded
+            message's attachments. Required when they are carried over.
 
     Returns:
         str: Confirmation message with the sent email's message ID.
@@ -2907,27 +2918,33 @@ async def send_gmail_message(
             thread_id="thread_123"
         )
 
-        # Send a reply-all with the original quoted, deriving headers and
-        # recipients from the thread
+        # Reply to everyone with the original quoted: list all recipients
         send_gmail_message(
+            to="alice@example.com",
+            cc="bob@example.com, carol@example.com",
             subject="Re: Meeting tomorrow",
             body="Thanks for the update!",
             thread_id="thread_123",
-            reply_all=True,
-            quote_original=True
+            quote_original=True,
+            original_subject="Meeting tomorrow"
         )
 
-        # Forward a message with a note
+        # Forward a message with a note and its attachments
         send_gmail_message(
             to="user@example.com",
+            subject="Fwd: Q3 report",
             forward_message_id="abc123",
+            original_subject="Q3 report",
+            original_attachments=["q3.pdf"],
             body="FYI - see below."
         )
 
         # Forward without the original attachments
         send_gmail_message(
             to="user@example.com",
+            subject="Fwd: Q3 report",
             forward_message_id="abc123",
+            original_subject="Q3 report",
             include_forwarded_attachments=False
         )
     """
